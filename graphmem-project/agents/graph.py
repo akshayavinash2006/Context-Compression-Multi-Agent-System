@@ -13,6 +13,7 @@ from __future__ import annotations
 import operator
 import re
 import sqlite3
+import time
 from typing import Annotated, Any, TypedDict
 
 from langchain_core.messages import AIMessage, AnyMessage
@@ -69,18 +70,23 @@ class AgentState(TypedDict, total=False):
     cited: list[str]
     citation_missing: bool
     memory_id: str
+    write_latency_s: float
+    write_notified: list[str]
+    handoff_gap_s: float
     call_meta: dict
 
 
 def build_agent_graph():
     def read_context(s: AgentState, config: RunnableConfig):
+        t_enter = time.perf_counter()
         rt = _rt(config)
         mem, cfg, agent = rt["memory"], rt["cfg"], s["agent"]
         ev = s["event"]
         query = ev["text"]
+        h = s.get("handoff")
+        handoff_gap_s = max(0.0, t_enter - h["finished_pc"]) if h and h.get("finished_pc") else 0.0
         ctx = mem.read(agent, query, token_budget=rt.get("token_budget") or cfg.retrieval.token_budget_default)
         context_text, delivered = ctx.context_text, list(ctx.memory_ids)
-        h = s.get("handoff")
         if h:                                       # explicit hand-off, same for every condition
             line = format_memory_line(h["memory_id"], "diagnosis", h["turn"], h["text"])
             context_text = line + ("\n" + context_text if context_text else "")
@@ -95,10 +101,25 @@ def build_agent_graph():
             max_iterations=cfg.compression.get("context_max_iterations", 2))
         context_text, compression_meta = context_compressor(
             context_text, task=task, metadata={"reference": delivered})
+        if hasattr(mem, "emit"):
+            mem.emit("compress_context", {
+                "turn": mem.now, "agent": agent, "event_id": ev.get("id"),
+                "read_latency_s": round(ctx.latency_s, 6),
+                "compression_latency_s": round(compression_meta["latency_s"], 6),
+                "memory_ids": delivered, "tokens": compression_meta["tokens"],
+                "original_tokens": compression_meta["original_tokens"],
+            })
         if h and hasattr(mem, "emit"):
-            mem.emit("context_flow", {"from": "diagnosis", "to": agent,
-                                       "memory_ids": [h["memory_id"]],
-                                       "tokens": compression_meta["tokens"], "turn": h["turn"]})
+            mem.emit("context_flow", {
+                "from": "diagnosis", "to": agent, "memory_ids": [h["memory_id"]],
+                "tokens": compression_meta["tokens"], "turn": h["turn"],
+                "latency_s": round(handoff_gap_s + ctx.latency_s + compression_meta["latency_s"], 6),
+                "handoff_gap_s": round(handoff_gap_s, 6),
+                "read_latency_s": round(ctx.latency_s, 6),
+                "compression_latency_s": round(compression_meta["latency_s"], 6),
+                "sender_latency_s": round(h.get("turn_latency_s", 0.0), 6),
+                "sender_llm_latency_s": round(h.get("llm_latency_s", 0.0), 6),
+            })
         msgs = AGENT_PROMPT.format_messages(role=role["role"], role_description=role["description"],
                                             context=context_text or "(no facts available)", task=task)
         rt["logger"].set_context(turn=mem.now, agent=agent, event_id=ev.get("id"))
@@ -107,7 +128,7 @@ def build_agent_graph():
         context_meta["original_reference"] = delivered
         context_meta["tokens_used"] = compression_meta["tokens"]
         return {"context": context_meta, "delivered": delivered, "messages": msgs, "task": task,
-                "n_tool_calls": 0}
+                "handoff_gap_s": round(handoff_gap_s, 6), "n_tool_calls": 0}
 
     def call_model(s: AgentState, config: RunnableConfig):
         rt = _rt(config)
@@ -163,8 +184,10 @@ def build_agent_graph():
         mem, agent = rt["memory"], s["agent"]
         kind = "observation" if task_kind(agent) in ("sensor", "history") else "derived"
         mid = mem.write(agent, s["answer"], derived_from=s["cited"], event_id=s["event"].get("id"), kind=kind)
+        wi = getattr(mem, "last_write_info", {}) or {}
         mem.after_turn(agent, s.get("delivered", []), [] if s.get("citation_missing") else s["cited"])
-        return {"memory_id": mid}
+        return {"memory_id": mid, "write_latency_s": wi.get("latency_s", 0.0),
+                "write_notified": list(wi.get("notified", []))}
 
     g = StateGraph(AgentState)
     g.add_node("read_context", read_context)
@@ -213,13 +236,21 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
 
     def replay_write(s: RunState, config: RunnableConfig):
         ev = s["current"]
-        mid = _rt(config)["memory"].write(ev["source_agent"], ev["text"], event_id=ev["id"], kind="observation")
+        mem = _rt(config)["memory"]
+        t0 = time.perf_counter()
+        mid = mem.write(ev["source_agent"], ev["text"], event_id=ev["id"], kind="observation")
+        turn_lat = round(time.perf_counter() - t0, 6)
+        wi = getattr(mem, "last_write_info", {}) or {}
         return {"turns": [{"turn": s["turn"], "agent": ev["source_agent"], "event_id": ev["id"],
-                           "memory_id": mid, "replay": True}]}
+                           "memory_id": mid, "replay": True, "turn_latency_s": turn_lat,
+                           "read_latency_s": 0.0, "compression_latency_s": 0.0, "llm_latency_s": 0.0,
+                           "write_latency_s": round(wi.get("latency_s", turn_lat), 6),
+                           "notified": list(wi.get("notified", [])), "authors_read": {}}]}
 
     def make_runner(name: str):
         def run(s: RunState, config: RunnableConfig):
             rt = _rt(config)
+            mem = rt["memory"]
             ev = s["current"]
             handoff = None
             agent = name
@@ -229,27 +260,56 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
                 if interrupt_before_report:
                     from langgraph.types import interrupt
                     interrupt({"question": ev["text"], "diagnosis": s["last"]})
-                handoff = {"memory_id": s["last"]["memory_id"], "text": s["last"]["answer"],
-                           "turn": s["last"]["turn"]}
+                handoff = {
+                    "memory_id": s["last"]["memory_id"], "text": s["last"]["answer"],
+                    "turn": s["last"]["turn"], "finished_pc": s["last"].get("finished_pc"),
+                    "turn_latency_s": s["last"].get("turn_latency_s", 0.0),
+                    "llm_latency_s": s["last"].get("llm_latency_s", 0.0),
+                    "write_latency_s": s["last"].get("write_latency_s", 0.0),
+                }
+            t_turn0 = time.perf_counter()
             start = rt["logger"].mark()
             out = agent_graph.invoke({"agent": agent, "event": ev, "handoff": handoff}, config)
+            finished_pc = time.perf_counter()
+            turn_lat = round(finished_pc - t_turn0, 6)
             rt["logger"].annotate_since(start, delivered=out.get("delivered", []), cited=out.get("cited", []),
                                         citation_missing=out.get("citation_missing", False),
                                         tool_rounds=out.get("n_tool_calls", 0))
+            llm_lat = round(sum(r.get("latency_s", 0.0) for r in rt["logger"].records[start:]), 6)
+            read_lat = round(out["context"].get("latency_s", 0.0), 6)
+            comp_lat = round(out["context"].get("context_compression", {}).get("latency_s", 0.0), 6)
+            write_lat = round(out.get("write_latency_s", 0.0), 6)
+            handoff_gap = round(out.get("handoff_gap_s", 0.0), 6)
+            authors_read: dict[str, list[str]] = {}
+            writers_fn = getattr(mem, "writers_of", None)
+            if writers_fn is not None:
+                for mid_r in out.get("delivered", []):
+                    for auth in writers_fn(mid_r):
+                        if auth and auth != agent:
+                            authors_read.setdefault(auth, []).append(mid_r)
             turn = {"turn": s["turn"], "agent": agent, "event_id": ev["id"], "memory_id": out["memory_id"],
                     "delivered": out.get("delivered", []), "cited": out.get("cited", []),
                     "context_tokens": out["context"]["tokens_used"], "answer": out["answer"],
                     "original_context_tokens": out["context"].get("context_compression", {}).get("original_tokens", 0),
                     "compression_ratio": out["context"].get("context_compression", {}).get("ratio", 1.0),
                     "information_retention": out["context"].get("context_compression", {}).get("retention", 1.0),
-                    "compression_latency_s": out["context"].get("context_compression", {}).get("latency_s", 0.0),
+                    "compression_latency_s": comp_lat,
+                    "read_latency_s": read_lat,
+                    "llm_latency_s": llm_lat,
+                    "write_latency_s": write_lat,
+                    "handoff_gap_s": handoff_gap,
+                    "turn_latency_s": turn_lat,
+                    "notified": out.get("write_notified", []),
+                    "authors_read": authors_read,
+                    "handoff_from": "diagnosis" if name == "report" else None,
+                    "sender_turn_latency_s": round(handoff.get("turn_latency_s", 0.0), 6) if handoff else 0.0,
                     "compression_warning": out["context"].get("context_compression", {}).get("warning"),
                     "citation_missing": out.get("citation_missing", False),
                     "provider": (out.get("call_meta") or {}).get("provider"),
                     "fallback_used": (out.get("call_meta") or {}).get("fallback_used", False)}
             update: dict = {"turns": [turn]}
             if name == "diagnosis":
-                update["last"] = {**turn}
+                update["last"] = {**turn, "finished_pc": finished_pc}
             if name == "report":
                 update["answers"] = [{
                     "event_id": ev["id"], "question": ev["text"], "gold": ev.get("gold"),

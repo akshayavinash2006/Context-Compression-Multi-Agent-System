@@ -1,6 +1,7 @@
 """GraphMemory: public API (plan §12). write/read/maintain invoke compiled LangGraph graphs."""
 from __future__ import annotations
 
+import time
 from collections import Counter
 
 import networkx as nx
@@ -79,6 +80,7 @@ class GraphMemory:
         self.counters: Counter = Counter()
         self.decisions: list[dict] = []
         self.deliveries: list[dict] = []
+        self.last_write_info: dict = {}
         self.listener = None          # optional callable(kind, payload): live UI events
         self._next_id = 1
         self._write_graph = build_write_graph(self)
@@ -94,6 +96,9 @@ class GraphMemory:
 
     def keywords_text(self, mid: str) -> list[str]:
         return [self.store.g.nodes[k]["canonical"] for k in self.store.keywords_of(mid)]
+
+    def writers_of(self, mid: str) -> list[str]:
+        return self.store.writers(mid) if mid in self.store.g else []
 
     # ---------- helpers used by graph nodes ----------
     def embed(self, text: str) -> np.ndarray:
@@ -157,7 +162,13 @@ class GraphMemory:
         out = self._write_graph.invoke({
             "agent": agent, "text": text, "recipients": recipients or [],
             "derived_from": list(derived_from or []), "event_id": event_id, "kind": kind})
-        return out["memory_id"]
+        mid = out["memory_id"]
+        self.last_write_info = {
+            "memory_id": mid,
+            "latency_s": out.get("latency_s", 0.0),
+            "notified": list(out.get("notified", [])),
+        }
+        return mid
 
     def read(self, agent: str, query: str, token_budget: int | None = None, record: bool = True) -> ReadResult:
         budget = token_budget or self.cfg.retrieval.token_budget_default
@@ -165,7 +176,8 @@ class GraphMemory:
         res = ReadResult(memory_ids=out["memory_ids"], context_text=out["context_text"],
                          tokens_used=out["tokens_used"], scores=out["scores"],
                          seeds_used={k: round(v, 4) for k, v in out["seeds"].items()},
-                         fallback=out.get("fallback"))
+                         fallback=out.get("fallback"),
+                         latency_s=out.get("latency_s", 0.0))
         self.counters["reads"] += 1
         return res
 
@@ -184,9 +196,11 @@ class GraphMemory:
 
     # ---------- housekeeping ----------
     def maintain(self) -> dict:
+        t0 = time.perf_counter()
         out = self._maintain_graph.invoke({})
         res = {"archived": out["archived"], "keywords_merged": out["keywords_merged"],
-               "keywords_removed": out["keywords_removed"], **out["stats"]}
+               "keywords_removed": out["keywords_removed"],
+               "latency_s": round(time.perf_counter() - t0, 6), **out["stats"]}
         self.emit("maintain", res)
         return res
 

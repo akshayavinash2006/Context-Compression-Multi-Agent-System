@@ -1,6 +1,7 @@
 """MemoryBackend interface shared by GraphMemory and all baselines (plan §12, §15)."""
 from __future__ import annotations
 
+import time
 from collections import Counter
 
 from graphmem.clock import Clock
@@ -23,6 +24,7 @@ class MemoryBackend:
         self.counters: Counter = Counter()
         self.decisions: list[dict] = []
         self.deliveries: list[dict] = []
+        self.last_write_info: dict = {}
         self.listener = None          # optional callable(kind, payload): live UI events
 
     def emit(self, kind: str, payload: dict) -> None:
@@ -32,11 +34,16 @@ class MemoryBackend:
             except Exception:
                 pass
 
+    def writers_of(self, mid: str) -> list[str]:
+        m = self.by_id.get(mid)
+        return [m["agent"]] if m else []
+
     # ---------- interface ----------
     def register_agent(self, name: str, role: str, profile_keywords: list[str]) -> None:
         self.agents[name] = {"role": role, "profile": list(profile_keywords)}
 
     def write(self, agent: str, text: str, recipients=None, derived_from=None, event_id=None, kind=None) -> str:
+        t0 = time.perf_counter()
         mid = f"M{len(self.messages) + 1}"
         msg = {"id": mid, "agent": agent, "turn": self.clock.now, "text": text, "event_id": event_id,
                "derived_from": list(derived_from or []),
@@ -47,11 +54,14 @@ class MemoryBackend:
         self.counters["writes"] += 1
         self.counters["orig_tokens_written"] += msg["tokens"]
         self.on_write(msg)
+        lat = round(time.perf_counter() - t0, 6)
+        msg["write_latency_s"] = lat
+        self.last_write_info = {"memory_id": mid, "latency_s": lat, "notified": []}
         self.emit("write", {"turn": msg["turn"], "agent": agent, "event_id": event_id, "decision": "append",
                             "memory_id": mid, "target": None, "superseded": None, "notified": [],
                             "text": text, "original": text, "kind": msg["kind"], "tokens": msg["tokens"],
                             "orig_tokens": msg["tokens"], "keywords": [], "derived_from": msg["derived_from"],
-                            "n_writers": 1, "stats": self.stats(),
+                            "n_writers": 1, "stats": self.stats(), "latency_s": lat,
                             "orig_tokens_total": self.counters["orig_tokens_written"]})
         return mid
 
@@ -62,16 +72,20 @@ class MemoryBackend:
         raise NotImplementedError
 
     def read(self, agent: str, query: str, token_budget: int | None = None, record: bool = True) -> ReadResult:
+        t0 = time.perf_counter()
         prefix, msgs = self.prefix_text(), self.select(agent, query, token_budget)
         lines = [self.line(m) for m in msgs]
         text = "\n".join(([prefix] if prefix else []) + lines)
         self.counters["reads"] += 1
+        tokens_used = self.count_tokens(text)
+        lat = round(time.perf_counter() - t0, 6)
         res = ReadResult(memory_ids=[m["id"] for m in msgs], context_text=text,
-                         tokens_used=self.count_tokens(text), scores={})
+                         tokens_used=tokens_used, scores={}, latency_s=lat)
         if record:
             self.emit("read", {"turn": self.clock.now, "agent": agent, "query": query,
                                "memory_ids": res.memory_ids, "tokens_used": res.tokens_used,
                                "budget": token_budget, "fallback": None, "scores": {}, "seeds": [],
+                               "latency_s": lat,
                                "full_history_tokens": self.counters["orig_tokens_written"]})
         return res
 
