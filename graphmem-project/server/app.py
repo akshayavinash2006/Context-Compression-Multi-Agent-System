@@ -148,7 +148,8 @@ class Run:
             t_init = time.perf_counter()
             gen = stream_scenario(self.scenario, self.memory, self.models, self.logger, self.cfg,
                                   mode=self.opts.get("mode", "replay"), thread_id=self.id,
-                                  token_budget=self.opts.get("budget"))
+                                  token_budget=self.opts.get("budget"),
+                                  pace_s=float(self.opts.get("pace_s") or 0.0))
             it = iter(gen)
             active_pipeline_s += time.perf_counter() - t_init
             while True:
@@ -184,6 +185,8 @@ class Run:
                                 t = {**t, "correct": task_correct(t["agent"], t["parsed"], t.get("gold") or {})}
                                 self.tasks.append(t)
                                 self.push("task", t)
+                        for h in val.get("handoffs", []):       # explicit agent-to-agent wire, for the demo
+                            self.push("handoff", {**h, "node": node})
                         for trn in val.get("turns", []):
                             self.push("pipeline_step", {
                                 "node": node, **trn,

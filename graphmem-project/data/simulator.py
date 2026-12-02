@@ -19,6 +19,27 @@ MACHINE_POOL = [f"cnc-{i}" for i in range(1, 10)] + [f"vmc-{i}" for i in range(1
                [f"lathe-{i}" for i in range(2, 6)]
 VIB_LIMIT, TEMP_LIMIT = 6, 70
 
+# Fallback zone map for non-plant scenarios, so every event has a physical home for the demo.
+# (Car-plant scenarios in data/automotive.py set `ev["zone"]` from their own ZONE_OF map.)
+DEFAULT_ZONE_BY_PREFIX = {
+    "cnc": "Machining", "vmc": "Machining", "hmc": "Machining", "mill": "Machining",
+    "lathe": "Turning", "grinder": "Grinding", "edm": "Toolroom",
+    "press": "Press Shop", "prs": "Press Shop",
+    "rob": "Body Shop", "robot": "Body Shop",
+    "pnt": "Paint Shop", "asm": "Final Assembly", "agv": "Final Assembly",
+    "qc": "Quality",
+}
+
+
+def _machine_prefix(m: str | None) -> str | None:
+    if not m or "-" not in m:
+        return None
+    return m.split("-", 1)[0].lower()
+
+
+def default_zone(machine: str | None) -> str | None:
+    return DEFAULT_ZONE_BY_PREFIX.get(_machine_prefix(machine) or "")
+
 CAUSES = {
     "bearing_wear": {
         "symptom": "vibration",
@@ -319,11 +340,13 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
                 else g.get("supporting_events", [])
             ev["gold"] = g
             ev["hops"] = e["hops"]
+            ev["zone"] = default_zone(g.get("machine"))
         else:
             ev["entities"] = e.get("entities", [])
             ev["needed_by"] = e.get("needed_by", [])
             ev["duplicate_of"] = pos_to_id.get(e["dup_of_pos"]) if "dup_of_pos" in e else None
             ev["corrects"] = pos_to_id.get(e["corrects_pos"]) if "corrects_pos" in e else None
+            ev["zone"] = default_zone(next(iter(ev["entities"]), None))
         events.append(ev)
     if injected_error:
         injected_error = {"event_id": pos_to_id[injected_error.pop("pos")], **injected_error}
@@ -347,6 +370,9 @@ def worked_example() -> dict:
     events = []
     for i, (t, src, text) in enumerate(ev, start=1):
         e = {"id": f"E{i:03d}", "turn": i, "type": t, "source_agent": src, "text": text}
+        machine_hint = "cnc-3" if "CNC-3" in text else ("cnc-5" if "CNC-5" in text else
+                                                        ("vmc-12" if "VMC-12" in text else "cnc-3"))
+        e["zone"] = default_zone(machine_hint)
         if t == "question":
             e["gold"] = {"machine": "cnc-3", "root_cause": "bearing_wear", "action": ACTIONS["bearing_wear"],
                          "supporting_events": ["E003", "E005"]}

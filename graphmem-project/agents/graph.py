@@ -333,6 +333,7 @@ class RunState(TypedDict, total=False):
     answers: Annotated[list[dict], operator.add]
     tasks: Annotated[list[dict], operator.add]   # Quality/SPC, Traceability and Predictive answers
     turns: Annotated[list[dict], operator.add]   # per agent turn summary (for metrics/demo)
+    handoffs: Annotated[list[dict], operator.add]  # explicit agent-to-agent handoffs (for the demo stream)
     maintenance_log: Annotated[list[dict], operator.add]
 
 
@@ -391,7 +392,11 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
         i = s.get("i", 0)
         if i >= len(s["events"]):
             return {"current": None}
-        turn = _rt(config)["memory"].tick()
+        rt = _rt(config)
+        pace = float(rt.get("pace_s") or 0.0)
+        if pace > 0 and i > 0:                          # demo pacing: space events out so viewers can follow
+            time.sleep(pace)
+        turn = rt["memory"].tick()
         return {"current": s["events"][i], "i": i + 1, "turn": turn}
 
     def route_event(s: RunState, config: RunnableConfig):
@@ -490,6 +495,18 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
                     "provider": (out.get("call_meta") or {}).get("provider"),
                     "fallback_used": (out.get("call_meta") or {}).get("fallback_used", False)}
             update: dict = {"turns": [turn]}
+            if handoff:                                 # make the agent-to-agent wire visible in the stream
+                update["handoffs"] = [{
+                    "turn": s["turn"], "event_id": ev["id"],
+                    "from": handoff.get("agent", "diagnosis"), "to": agent,
+                    "memory_ids": [handoff["memory_id"]],
+                    "text": (handoff.get("text") or "").strip(),
+                    "tokens": out["context"].get("tokens_used", 0),
+                    "handoff_gap_s": handoff_gap,
+                    "sender_turn_latency_s": round(handoff.get("turn_latency_s", 0.0), 6),
+                    "zone_from": (ev.get("zone") if handoff.get("agent") in (None, agent) else None),
+                    "comm": rt.get("comm", "prompt"),
+                }]
             if name == "diagnosis":
                 update["last"] = {**turn, "finished_pc": finished_pc}
             if name == "spc":
@@ -560,19 +577,20 @@ def register_agents(memory, machines: list[str], zones: dict | None = None):
         memory.register_agent(zid, r["role"], r["profile"])
 
 
-def _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id, token_budget, comm="prompt"):
+def _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id, token_budget,
+             comm="prompt", pace_s: float = 0.0):
     zones = scenario.get("zones") or {}
     register_agents(memory, scenario.get("machines", []), zones)
     app = build_orchestrator(checkpointer, cfg.get("demo", {}).get("interrupt_before_report", False))
     configurable = {"thread_id": thread_id or scenario["scenario_id"], "memory": memory,
                     "models": models, "logger": logger, "cfg": cfg, "mode": mode,
-                    "token_budget": token_budget, "zones": zones}
+                    "token_budget": token_budget, "zones": zones, "pace_s": float(pace_s or 0.0)}
     if comm != "prompt":                          # communication-method experiments (comm/)
         configurable.update(_comm_runtime(comm, memory, cfg, zones, token_budget))
     config = {"configurable": configurable,
               "recursion_limit": 8 * len(scenario["events"]) + 50}
     init = {"events": scenario["events"], "i": 0, "turn": 0, "answers": [], "tasks": [], "turns": [],
-            "maintenance_log": []}
+            "handoffs": [], "maintenance_log": []}
     return app, config, init
 
 
@@ -600,12 +618,13 @@ def _close_comm(config: dict) -> dict:
 
 def run_scenario(scenario: dict, memory, models: dict, logger, cfg, mode: str = "replay",
                  checkpointer=None, thread_id: str | None = None, token_budget: int | None = None,
-                 comm: str = "prompt") -> dict:
+                 comm: str = "prompt", pace_s: float = 0.0) -> dict:
     """Runs one scenario through the orchestrator graph; returns the final RunState.
 
-    `comm` picks how agents get memory: prompt (default), mcp or token (see comm/)."""
+    `comm` picks how agents get memory: prompt (default), mcp or token (see comm/).
+    `pace_s` adds a delay between events (demo pacing; 0 = no delay)."""
     app, config, init = _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id,
-                                 token_budget, comm)
+                                 token_budget, comm, pace_s)
     try:
         final = app.invoke(init, config)
     finally:
@@ -617,10 +636,10 @@ def run_scenario(scenario: dict, memory, models: dict, logger, cfg, mode: str = 
 
 def stream_scenario(scenario: dict, memory, models: dict, logger, cfg, mode: str = "replay",
                     checkpointer=None, thread_id: str | None = None, token_budget: int | None = None,
-                    comm: str = "prompt"):
+                    comm: str = "prompt", pace_s: float = 0.0):
     """Same as run_scenario but yields LangGraph `updates` events (for the live demo)."""
     app, config, init = _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id,
-                                 token_budget, comm)
+                                 token_budget, comm, pace_s)
     try:
         yield from app.stream(init, config, stream_mode="updates")
     finally:

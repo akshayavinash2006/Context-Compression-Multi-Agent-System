@@ -64,6 +64,8 @@ def main():
     ap.add_argument("--inject", action="store_true", help="replace the bearing record with a wrong fact")
     ap.add_argument("--out", default="results/trace.html")
     ap.add_argument("--graphml", default="results/memory_graph.graphml")
+    ap.add_argument("--pace", type=float, default=0.0,
+                    help="seconds of delay between events (demo pacing; 0 = no delay)")
     args = ap.parse_args()
 
     cfg = load_config()
@@ -75,7 +77,7 @@ def main():
                 sc["injected_error"] = {"event_id": e["id"]}
                 break
     mem = GraphMemory(cfg, scenario_id=sc["scenario_id"])
-    out = run_scenario(sc, mem, get_models(cfg, args.preset), CallLogger(), cfg)
+    out = run_scenario(sc, mem, get_models(cfg, args.preset), CallLogger(), cfg, pace_s=args.pace)
     a = out["answers"][args.question]
     tr = mem.trace(a["report_memory_id"])
     p = trace_to_html(tr, args.out, a["question"])
