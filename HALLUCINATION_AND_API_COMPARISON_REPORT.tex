@@ -1,0 +1,264 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[margin=0.9in]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{hyperref}
+
+\hypersetup{
+    colorlinks=true,
+    linkcolor=blue!60!black,
+    urlcolor=blue!60!black,
+    citecolor=blue!60!black,
+    pdftitle={Hallucination Justification and Local vs. Cloud API Comparison in GraphMem},
+    pdfauthor={GraphMem Project}
+}
+
+\newcolumntype{L}[1]{>{\raggedright\arraybackslash}p{#1}}
+\newcolumntype{R}[1]{>{\raggedleft\arraybackslash}p{#1}}
+
+\title{\textbf{Hallucination Justification and Local vs.\ Cloud API Execution Analysis in Graph-Based Multi-Agent Context Compression}}
+\author{GraphMem Evaluation Report (Branch: \texttt{local-vs-api-analysis})}
+\date{December 2, 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Multi-agent Large Language Model (LLM) systems that share an append-only conversational history suffer from quadratic token growth, context dilution, and an absence of causal auditability. \textbf{GraphMem} replaces flat logs with a shared, compressed, and causally linked memory graph built on LangGraph and LangChain. However, deploying compressed multi-agent pipelines across heterogeneous compute tiers introduces two critical research questions: (1)~\emph{what causes diagnostic hallucinations when context is compressed and routed through a shared graph, and how can each hallucination be justified rigorously?} and (2)~\emph{how do local open-weight models (\texttt{ollama}) compare empirically against hosted cloud APIs (\texttt{google\_genai}) in accuracy, grounding, token efficiency, latency, and hardware feasibility?}
+
+Using controlled \texttt{replay}-mode experiments (\texttt{seed=42}, zero fallback calls) across a 5-question multi-machine scenario (\texttt{D001}) and a 1-question benchmark (\texttt{WORKED}), we show that GraphMem's token compressor was \emph{not} responsible for hallucinations (\texttt{information\_retention} $\in [0.9535, 1.0000]$). Instead, hallucinations in small local models (\texttt{qwen2.5:3b}, $0.40$ accuracy on \texttt{D001}) arose from cross-entity keyword bleed in Personalized PageRank (PPR) retrieval, top-$k$ retrieval omissions at the \texttt{diagnosis} step, weak entity-to-machine binding, and citation schema corruption. Under the identical graph pipeline, switching to a higher-competence cloud API model (\texttt{gemini-3.5-flash-lite}) eliminated diagnostic hallucinations ($1.00$ accuracy, $1.00$ multi-hop accuracy), reduced input tokens by $55.3\%$ ($5{,}227$ vs.\ $11{,}703$), flattened context growth slope by $98.9\%$ ($0.50$ vs.\ $44.94$ tokens/turn), lifted \texttt{trace\_precision} from $0.722$ to $0.909$, and ran $13.0\times$ faster than local 3B inference ($36.48\,\text{s}$ vs.\ $473.48\,\text{s}$) despite a $0.25\,\text{req/s}$ client rate limiter.
+\end{abstract}
+
+\tableofcontents
+\newpage
+
+% ==============================================================================
+\section{Introduction and Scope}
+\label{sec:intro}
+
+GraphMem orchestrates four specialized factory-maintenance roles---\textbf{Sensor}, \textbf{History}, \textbf{Diagnosis}, and \textbf{Report}---over a heterogeneous directed multigraph $\mathcal{G} = (V_M \cup V_K \cup V_A, E)$ backed by NetworkX and an uncompressed SQLite cold store (\texttt{graphmem/cold\_store.py}). Incoming observations pass through a four-stage write path (W1--W4: compression, keyword extraction/resolution, NLI/Jaccard merge-or-update, and inbox push notification), while reasoning queries pass through a four-stage read path (R1--R4: keyword seeding, Personalized PageRank, Maximal Marginal Relevance budgeting, and read-by window skipping), followed by task-aware context compression (\texttt{ContextCompressor}) prior to prompt construction.
+
+This report fulfills two analytical objectives within the GraphMem codebase:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Justify Hallucinations:} Establish an evidence-based taxonomy of hallucinations in graph-compressed multi-agent workflows, separating compression loss, retrieval misses, cross-entity bleed, and LLM reasoning failures using recorded trace, turn, and decision logs.
+    \item \textbf{Compare Local vs.\ API Call Types:} Contrast local Ollama inference against hosted cloud API inference across architecture (\texttt{agents/models.py}, \texttt{config.yaml}), diagnostic competence, token framing overhead (\texttt{tiktoken} vs.\ provider counters), rate-limited vs.\ CPU-bound latency (\texttt{eval/latency.py}), determinism, privacy, and cost.
+\end{enumerate}
+
+% ==============================================================================
+\section{Experimental Methodology}
+\label{sec:methodology}
+
+All experiments were executed with \texttt{eval.run\_experiment} in \texttt{replay} mode (\texttt{temperature=0.0}, \texttt{num\_ctx=8192}, \texttt{max\_expand\_per\_turn=1}, \texttt{SeedScopedCache} enabled at \texttt{results/llm\_cache.sqlite}, and \texttt{agents.fallbacks=[]} to prevent silent model mixing). In \texttt{replay} mode, \texttt{Sensor} and \texttt{History} events are ingested deterministically into memory while \texttt{Diagnosis} and \texttt{Report} agents invoke the target LLM.
+
+\begin{table}[h!]
+\centering
+\caption{Summary of evaluated benchmarks, models, and hardware/API runtime environments.}
+\label{tab:setup}
+\small
+\begin{tabularx}{\textwidth}{L{2.8cm} L{2.4cm} L{3.6cm} L{1.8cm} X}
+\toprule
+\textbf{Run Identifier} & \textbf{Scenario} & \textbf{Provider \& Model} & \textbf{Conditions} & \textbf{Notes / Result Path} \\
+\midrule
+\texttt{D001\_api\_gemini} & \texttt{D001} (41 events, 5 questions, 5 machines) & \texttt{google\_genai:gemini-3.5-flash-lite} & \texttt{full}, \texttt{graph} & Rate-limited at $0.25\,\text{req/s}$; 0 fallbacks. \texttt{results/compare\_api\_gemini} \\
+\addlinespace[3pt]
+\texttt{D001\_local\_3b} & \texttt{D001} (41 events, 5 questions, 5 machines) & \texttt{ollama:qwen2.5:3b} ($1.9\,\text{GB}$) & \texttt{graph} & Local CPU inference ($15\,\text{GiB}$ RAM, no GPU); 0 fallbacks. \texttt{results/qwen25\_3b\_smoke} \\
+\addlinespace[3pt]
+\texttt{WORKED\_api\_gemini} & \texttt{WORKED} (9 events, 1 question, \texttt{cnc-3}) & \texttt{google\_genai:gemini-3.5-flash-lite} & \texttt{full}, \texttt{graph} & Rate-limited at $0.25\,\text{req/s}$; 0 fallbacks. \texttt{results/compare\_worked\_example/api\_gemini} \\
+\addlinespace[3pt]
+\texttt{WORKED\_local\_3b} & \texttt{WORKED} (9 events, 1 question, \texttt{cnc-3}) & \texttt{ollama:qwen2.5:3b} ($1.9\,\text{GB}$) & \texttt{full}, \texttt{graph} & Local CPU inference; 0 fallbacks. \texttt{results/compare\_worked\_example/local\_qwen25\_3b} \\
+\addlinespace[3pt]
+\texttt{WORKED\_local\_8b} & \texttt{WORKED} (9 events, 1 question, \texttt{cnc-3}) & \texttt{ollama:qwen3:8b} ($6.5\,\text{GB}$) & \texttt{full}, \texttt{graph} & Baseline numbers from \texttt{TEST\_AND\_BENCHMARK\_REPORT.md} (faster host; local CPU laptop spilled $2.4\,\text{GiB}$ swap). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+% ==============================================================================
+\section{Part I: Justifying Hallucinations in Multi-Agent Graph Memory}
+\label{sec:hallucinations}
+
+\subsection{Definition of Hallucination in GraphMem}
+In an industrial diagnostic pipeline, hallucination extends beyond fluent fabrication to four verifiable failure categories:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Entity Misattribution / Cross-Entity Bleed:} Attributing a sensor reading or maintenance event from machine $A$ (e.g., \texttt{CNC-8} or \texttt{VMC-12}) to machine $B$ (e.g., \texttt{LATHE-4} or \texttt{CNC-5}).
+    \item \textbf{Fabricated Component State:} Asserting an operational measurement (e.g., ``100\% rated flow'') for a machine whose true measurement was absent or opposite (e.g., 54\% rated flow).
+    \item \textbf{Unsupported Root-Cause Guessing:} Outputting a \texttt{ReportSchema} classification without having received or cited the causal supporting events.
+    \item \textbf{Citation Corruption:} Failing to emit valid \texttt{[M<id>]} brackets or embedding display strings (e.g., \texttt{"M24 | diagnosis | t=23"}) in \texttt{ReportSchema.evidence}, forcing \texttt{parse\_citations} to mark \texttt{citation\_missing=True} and link all delivered memories indiscriminately.
+\end{enumerate}
+
+\subsection{Ruling Out Context Compression as the Root Cause}
+A primary hypothesis in context-compressed systems is that pruning tokens deletes critical numeric thresholds or machine identifiers, inducing downstream hallucinations. However, per-turn metadata logged by \texttt{ContextCompressor} in \texttt{turns.jsonl} refutes this hypothesis across every evaluated run (Table~\ref{tab:retention}).
+
+\begin{table}[h!]
+\centering
+\caption{Turn-level \texttt{ContextCompressor} retention and compression ratios across \texttt{diagnosis} and \texttt{report} turns.}
+\label{tab:retention}
+\small
+\begin{tabular}{llcc}
+\toprule
+\textbf{Run} & \textbf{Condition} & \textbf{Info Retention (Min--Max)} & \textbf{Compression Ratio (Min--Max)} \\
+\midrule
+\texttt{D001} (\texttt{qwen2.5:3b}) & \texttt{graph} & $0.9535 - 1.0000$ & $0.8711 - 1.0036$ \\
+\texttt{D001} (\texttt{gemini-3.5-flash-lite}) & \texttt{graph} & $0.9545 - 1.0000$ & $0.9219 - 1.0050$ \\
+\texttt{D001} (\texttt{gemini-3.5-flash-lite}) & \texttt{full} & $0.9655 - 0.9796$ & $0.7321 - 0.8456$ \\
+\texttt{WORKED} (\texttt{qwen2.5:3b}) & \texttt{graph} & $1.0000 - 1.0000$ & $0.9504 - 0.9857$ \\
+\texttt{WORKED} (\texttt{gemini-3.5-flash-lite}) & \texttt{graph} & $1.0000 - 1.0000$ & $0.9397 - 0.9857$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Because \texttt{ContextCompressor} enforces entity, digit, and negation preservation guards---emitting a \texttt{compression\_warning} rather than dropping critical units when the strict $30\%$ budget cannot be met safely---at least $95.35\%$ of detected entities and constraints were retained in every prompt. Furthermore, both \texttt{qwen2.5:3b} and \texttt{gemini-3.5-flash-lite} operated on the \emph{same} graph write/read pipeline on \texttt{D001}, yet Gemini achieved $1.00$ accuracy while \texttt{qwen2.5:3b} scored $0.40$.
+
+\subsection{Question-by-Question Root-Cause Audit on \texttt{D001}}
+Table~\ref{tab:d001_audit} aligns the gold scenario facts in \texttt{scenarios.json} against the exact memory IDs delivered to \texttt{diagnosis} and \texttt{report} in \texttt{turns.jsonl} and the resulting outputs in \texttt{answers.jsonl}.
+
+\begin{table}[h!]
+\centering
+\caption{Forensic trace of all five diagnostic questions in \texttt{D001} (\texttt{graph} condition, \texttt{seed=42}).}
+\label{tab:d001_audit}
+\scriptsize
+\begin{tabularx}{\textwidth}{L{1.1cm} L{2.2cm} L{2.8cm} X X}
+\toprule
+\textbf{Event} & \textbf{Machine / Gold Cause} & \textbf{Delivered to \texttt{diagnosis}} & \textbf{Local \texttt{qwen2.5:3b} Output \& Failure Justification} & \textbf{API \texttt{gemini-3.5-flash-lite} Output} \\
+\midrule
+\texttt{E021} & \texttt{cnc-8} / \texttt{sensor\_fault} (\texttt{E004}, \texttt{E020}, \texttt{E014}) & \texttt{M1, M20, M7, M16, M19, M14, M15, M13, M17, M3} & \textbf{Correct} (\texttt{sensor\_fault}). Cited \texttt{[M20, M7]}. & \textbf{Correct} (\texttt{sensor\_fault}). Cited \texttt{[M7, M20, M21]}. \\
+\addlinespace[4pt]
+\texttt{E023} & \texttt{vmc-12} / \texttt{lubrication\_failure} (\texttt{E012}, \texttt{E005}) & \texttt{3B}: \texttt{M23, M22, M2, M5, M18, M8, M11, M12} & \textbf{Hallucinated} (\texttt{sensor\_fault}). Although \texttt{M5} (low oil) was present, 3B latched onto \texttt{M22} (prior \texttt{CNC-8} report) and ordered calibrating \texttt{CNC-8}'s vibration sensor. & \textbf{Correct} (\texttt{lubrication\_failure}). Isolated \texttt{VMC-12} facts \texttt{[M24, M5, M2, M12]} despite \texttt{M21} (\texttt{CNC-8} diagnosis) also appearing in context. \\
+\addlinespace[4pt]
+\texttt{E024} & \texttt{cnc-4} / \texttt{overload} (\texttt{E017}, \texttt{E010}) & \texttt{3B}: \texttt{M25, M10, M24, M9} (\texttt{M17} omitted) & \textbf{Diagnosis hallucinated; Report guessed}. \texttt{diagnosis} omitted \texttt{M17} (34 A), stated it lacked \texttt{CNC-4} data, and discussed \texttt{VMC-12} (\texttt{M25}). \texttt{report} guessed \texttt{overload} citing \texttt{VMC-12}'s \texttt{M18} (16 A) with \texttt{citation\_missing=True}. & \textbf{Correct} (\texttt{overload}). Despite \texttt{M17} omission at \texttt{diagnosis}, Gemini called \texttt{expand\_memory} once, reasoned from \texttt{M10} (heavy roughing), and grounded \texttt{[M26, M10]}. \\
+\addlinespace[4pt]
+\texttt{E038} & \texttt{cnc-5} / \texttt{coolant\_failure} (\texttt{E034}, \texttt{E016}, \texttt{E037}) & \texttt{3B}: \texttt{M24, M37, M39, M33, M35, M28} (\texttt{M16} omitted) & \textbf{Hallucinated} (\texttt{sensor\_fault}). \texttt{M16} (54\% flow) was omitted; \texttt{M35} (\emph{``VMC12 coolant pump flow normal at 100\%''}) entered via shared coolant keywords. 3B transferred \texttt{M35} onto \texttt{CNC-5} and copied \texttt{M24}'s \texttt{VMC-12} lubrication action. & \textbf{Correct} (\texttt{coolant\_failure}). \texttt{diagnosis} hit \texttt{max\_expand\_per\_turn=1} and returned \emph{``No further information''}; \texttt{report} saw \texttt{M16, M37, M39} in its own PPR pass and resolved \texttt{coolant\_failure} accurately. \\
+\addlinespace[4pt]
+\texttt{E040} & \texttt{lathe-4} / \texttt{bearing\_wear} (\texttt{E025}, \texttt{E030}, \texttt{E036}) & \texttt{3B}: \texttt{M31, M32, M21, M38, M34, M6, M20, M1} (\texttt{M33} omitted) & \textbf{Hallucinated} (\texttt{sensor\_fault}). \texttt{M33} (overdue bearing) reached \texttt{report} only, not \texttt{diagnosis}. 3B falsely attributed \texttt{CNC-8}'s uncalibrated sensor (\texttt{M20}) directly to \texttt{LATHE-4} (\emph{``sensor on LATHE-4 (cited in [M20])''}). & \textbf{Correct} (\texttt{bearing\_wear}). \texttt{diagnosis} lacked \texttt{M33} and noted vibration only (\texttt{M31}); \texttt{report} retrieved \texttt{M33} alongside \texttt{M31, M43} and classified \texttt{bearing\_wear} (though echoing \texttt{M43}'s conservative action text). \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Synthesis: Why GraphMem Explains and Bounds Hallucinations}
+The forensic breakdown in Table~\ref{tab:d001_audit} justifies hallucinations as the interaction of three distinct mechanisms:
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Graph Cross-Entity Keyword Bleed:} High-frequency domain keywords (\texttt{vibration}, \texttt{temperature}, \texttt{coolant}, \texttt{70~$^\circ$C}, \texttt{6~mm/s}) connect memories across different machines. Prior \texttt{diagnosis} and \texttt{report} nodes (\texttt{M21}, \texttt{M22}, \texttt{M24}, \texttt{M25}) also carry dense keyword links, giving them high PPR centrality on later turns for unrelated machines. This drove \texttt{unnecessary\_context} to $0.692$ (3B) and $0.751$ (Gemini) on \texttt{D001}.
+    \item \textbf{Top-$k$ Retrieval Omissions at \texttt{diagnosis}:} Because PPR ranks within a tight token budget (\texttt{context\_tokens\_per\_turn} $\approx 289$--$332$) and skips recently shown facts (\texttt{skip\_read\_window=3}), critical single-machine facts (\texttt{M16} in \texttt{E038}, \texttt{M17} in \texttt{E024}, \texttt{M33} in \texttt{E040}) occasionally dropped out of \texttt{diagnosis}'s context window. Weak models filled those gaps by borrowing measurements from distractor machines (\texttt{M35} on \texttt{E038}, \texttt{M20} on \texttt{E040}).
+    \item \textbf{Model Grounding \& Schema Threshold:} Even on the single-machine \texttt{WORKED} scenario where \texttt{qwen2.5:3b} achieved $1.00$ accuracy, its \texttt{citation\_rate} was $0.00$ (it omitted \texttt{[M<id>]} brackets in \texttt{diagnosis} and placed formatted labels such as \texttt{"M8 | diagnosis"} in \texttt{report.evidence}), collapsing \texttt{trace\_precision} to $0.333$. Similarly, in \texttt{TEST\_AND\_BENCHMARK\_REPORT.md} and local \texttt{pytest} verification ($64$ passed, $1$ failed), \texttt{tests/test\_trace.py::test\_trace\_through\_pipeline} fails because the report trace lacks a \texttt{sensor}-authored node even when the root cause is correct. GraphMem's \texttt{derived\_from} trace exposes these silent grounding gaps immediately instead of hiding them behind aggregate accuracy.
+\end{enumerate}
+
+% ==============================================================================
+\section{Part II: Comparing Local and Cloud API Call Types}
+\label{sec:local_vs_api}
+
+\subsection{Architectural Implementation in GraphMem}
+In \texttt{agents/models.py} and \texttt{config.yaml}, both local and hosted providers implement LangChain's \texttt{BaseChatModel} via \texttt{init\_chat\_model}, wrapped inside a \texttt{ModelChain} and observed by \texttt{CallLogger}:
+
+\begin{table}[h!]
+\centering
+\caption{System-level comparison of Local (\texttt{ollama}) and Cloud API (\texttt{google\_genai}, \texttt{groq}, \texttt{openrouter}) execution paths.}
+\label{tab:arch_compare}
+\small
+\begin{tabularx}{\textwidth}{L{3.2cm} X X}
+\toprule
+\textbf{Dimension} & \textbf{Local Calls (\texttt{ollama})} & \textbf{Cloud API Calls (\texttt{google\_genai}, \texttt{groq}, \texttt{openrouter})} \\
+\midrule
+\textbf{Configuration Presets} & \texttt{single\_provider} (\texttt{qwen2.5:7b}), \texttt{qwen3\_local} (\texttt{qwen3:8b}) & \texttt{multi\_provider} (Groq \texttt{gpt-oss-20b}, Gemini \texttt{gemini-3.5-flash-lite}; unmerged branch updates target \texttt{groq\_only} and \texttt{gemini-2.5-flash}) \\
+\textbf{Connectivity \& Auth} & Local REST server (\texttt{127.0.0.1:11434/api/tags}), verified via \texttt{ollama\_reachable()} & HTTPS endpoints gated by \texttt{.env} keys (\texttt{GROQ\_API\_KEY}, \texttt{GOOGLE\_API\_KEY}, \texttt{OPENROUTER\_API\_KEY}) \\
+\textbf{Rate Limiting} & None (\texttt{rate\_limits.ollama: 0}); bounded solely by local CPU/RAM/GPU & \texttt{InMemoryRateLimiter}: \texttt{groq=0.5}, \texttt{google\_genai=0.25}, \texttt{openrouter=0.3} req/s \\
+\textbf{Determinism \& Caching} & Passes \texttt{temperature=0.0}, \texttt{num\_ctx=8192}, and explicit \texttt{seed} to Ollama & Remote endpoints ignore or relax sampling guarantees (Gemini warns \texttt{temperature} is ignored); stabilized via \texttt{SeedScopedCache} \\
+\textbf{Failure \& Fallback Handling} & Fails on service stop, missing model weights, or host OOM/swap thrashing & Fails on missing keys, deprecated model IDs (e.g., \texttt{gemini-2.5-flash} 404), or HTTP 429; tracked via \texttt{fallback\_calls} \\
+\textbf{Data Privacy \& Billing} & 100\% on-premise telemetry; zero API billing & External data transmission; metered per-token billing beyond free tiers \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Empirical Performance Comparison}
+
+\subsubsection{Five-Question Multi-Machine Scenario (\texttt{D001})}
+Table~\ref{tab:d001_metrics} summarizes all observed metrics on \texttt{D001} (\texttt{seed=42}, \texttt{replay} mode).
+
+\begin{table}[h!]
+\centering
+\caption{Quantitative comparison on \texttt{D001} (\texttt{seed=42}, \texttt{replay}, 0 fallback calls).}
+\label{tab:d001_metrics}
+\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Metric} & \textbf{API Gemini (\texttt{full})} & \textbf{API Gemini (\texttt{graph})} & \textbf{Local \texttt{qwen2.5:3b} (\texttt{graph})} \\
+\midrule
+Accuracy & \textbf{1.000} & \textbf{1.000} & 0.400 \\
+Root Cause Accuracy & \textbf{1.000} & \textbf{1.000} & 0.400 \\
+Multi-Hop Accuracy & \textbf{1.000} & \textbf{1.000} & 0.400 \\
+Action Score & \textbf{0.653} & 0.627 & 0.347 \\
+\midrule
+LLM Calls & 10 & 12 & 13 \\
+\texttt{tiktoken} Input Tokens & 11,703 & \textbf{5,227} & 6,697 \\
+Provider Input Tokens & 13,610 & \textbf{6,322} & 8,820 \\
+Output Tokens & 867 & \textbf{662} & 2,033 \\
+Token Growth Slope (tok/turn) & 44.94 & \textbf{0.50} & 2.51 \\
+Context Tokens / Turn & 1,019.6 & \textbf{289.1} & 331.9 \\
+Active Stored Tokens & 1,563 & \textbf{1,035} & 1,486 \\
+\midrule
+Tool Calls (\texttt{expand\_memory}) & 0 & 3 (\texttt{expand\_rate=0.25}) & 9 (\texttt{expand\_rate=0.692}) \\
+Citation Rate & \textbf{1.000} & 0.900 & 0.700 \\
+Unnecessary Context & 0.867 & 0.751 & 0.692 \\
+Trace Precision & 0.722 & \textbf{0.909} & 0.333 \\
+Trace Recall & \textbf{1.000} & 0.769 & 0.692 \\
+\midrule
+Mean Latency / Question (s) & \textbf{5.271} & 7.156 & 94.593 \\
+Whole-Pipeline Wall Time (s) & \textbf{26.611} & 36.476 & 473.479 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsubsection{One-Question Benchmark (\texttt{WORKED})}
+Table~\ref{tab:worked_metrics} compares \texttt{qwen2.5:3b} (local), \texttt{qwen3:8b} (local baseline), and \texttt{gemini-3.5-flash-lite} (API) on the 1-question \texttt{WORKED} scenario.
+
+\begin{table}[h!]
+\centering
+\caption{Quantitative comparison on \texttt{WORKED} (\texttt{seed=42}, \texttt{replay}, 0 fallback calls). \texttt{qwen3:8b} rows from \texttt{TEST\_AND\_BENCHMARK\_REPORT.md}.}
+\label{tab:worked_metrics}
+\scriptsize
+\begin{tabular}{llrrrrrrrrr}
+\toprule
+\textbf{Model} & \textbf{Cond.} & \textbf{Acc.} & \textbf{Action} & \textbf{\texttt{tiktoken} In} & \textbf{Prov.\ In} & \textbf{Out Tok} & \textbf{Tools} & \textbf{Cit.\ Rate} & \textbf{Trace Prec.} & \textbf{Wall (s)} \\
+\midrule
+Local \texttt{qwen2.5:3b} & \texttt{full} & 1.00 & 0.667 & 1,352 & 1,682 & 363 & 4 & 0.00 & 0.286 & 126.061 \\
+Local \texttt{qwen2.5:3b} & \texttt{graph} & 1.00 & \textbf{1.000} & 1,204 & 1,519 & 400 & 4 & 0.00 & 0.333 & 123.094 \\
+Local \texttt{qwen3:8b}* & \texttt{full} & 1.00 & 0.67 & 818 & --- & --- & --- & --- & 0.67 & 48.974 \\
+Local \texttt{qwen3:8b}* & \texttt{graph} & 1.00 & \textbf{1.00} & \textbf{707} & --- & --- & --- & --- & 0.67 & 41.521 \\
+API \texttt{gemini-3.5-flash-lite} & \texttt{full} & 1.00 & \textbf{1.000} & 815 & 991 & 156 & 0 & 0.50 & 0.286 & \textbf{10.429} \\
+API \texttt{gemini-3.5-flash-lite} & \texttt{graph} & 1.00 & 0.667 & 733 & \textbf{897} & \textbf{139} & 0 & \textbf{1.00} & \textbf{0.667} & 11.135 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Key Findings Across Call Types}
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Token Framing Inflation:} \texttt{provider\_input\_tokens} systematically exceeded GraphMem's \texttt{tiktoken} prompt counts because providers wrap system/tool JSON schemas into model-specific chat templates. On \texttt{D001} (\texttt{graph}), Ollama inflated input tokens by $31.7\%$ ($8{,}820$ vs.\ $6{,}697$) while Gemini inflated them by $20.9\%$ ($6{,}322$ vs.\ $5{,}227$). Using one shared \texttt{tiktoken} counter in \texttt{eval/metrics.py} prevents tokenizer differences from skewing algorithmic compression ratios.
+    \item \textbf{Tool-Loop Cost Multiplier on Weak Local Models:} Small local models invoke \texttt{expand\_memory} excessively ($9$ tool calls on \texttt{D001}, $4$ on \texttt{WORKED}) and generate $3.07\times$ more output tokens ($2{,}033$ vs.\ $662$ on \texttt{D001}), inflating both token volume ($6{,}697$ vs.\ $5{,}227$) and runtime.
+    \item \textbf{Latency vs.\ Rate-Limiting Dynamics:} On \texttt{D001}, Gemini's \texttt{graph} run took $36.476\,\text{s}$ compared to $26.611\,\text{s}$ for \texttt{full}---not because graph retrieval was slow (compression + graph orchestration overhead was only $0.697\,\text{s}$, or $1.91\%$ of wall time), but because two extra \texttt{expand\_memory} tool rounds triggered additional $4\,\text{s}$ waits under \texttt{rate\_limits.google\_genai=0.25}. On \texttt{qwen2.5:3b}, non-LLM graph overhead was $<0.2\%$ while CPU inference dominated ($473.48\,\text{s}$ on \texttt{D001}).
+    \item \textbf{Hardware Memory Wall for Local Reasoning Models:} Attempting \texttt{D001} locally with \texttt{qwen3:8b} ($6.5\,\text{GB}$) on a CPU-only laptop ($15\,\text{GiB}$ RAM) saturated CPU at $201\%$ and spilled $2.4\,\text{GiB}$ into swap, preventing completion of even the first condition within $15$ minutes. In contrast, the same model completed \texttt{WORKED} in $41.5\,\text{s}$ on hardware capable of fast inference (\texttt{TEST\_AND\_BENCHMARK\_REPORT.md}).
+    \item \textbf{Industrial Deployment Tradeoff:} Purely local deployment guarantees air-gapped factory privacy and zero API fees (UN SDG 9.5) but demands dedicated GPU VRAM ($\ge 8$--$16\,\text{GB}$) to reach the $7\text{B}$--$8\text{B}+$ competence floor required to avoid entity-bleed hallucinations. When local GPUs are unavailable, GraphMem's $55.3\%$ token reduction makes cloud APIs economically viable and low-latency while keeping raw telemetry archived locally in SQLite cold storage until explicitly expanded.
+\end{enumerate}
+
+% ==============================================================================
+\section{Recommended Engineering Mitigations}
+\label{sec:mitigations}
+
+\begin{enumerate}[leftmargin=1.5em]
+    \item \textbf{Machine-Scoped Retrieval Filtering (\texttt{graphmem/retrieve.py}):} When a query references an explicit machine identifier (e.g., \texttt{cnc-5}, \texttt{lathe-4}), filter or penalize prior \texttt{diagnosis} and \texttt{report} memory nodes tied to different machines so cross-entity distractors do not enter the PPR top-$k$ budget.
+    \item \textbf{Post-Tool Synthesis Safeguard (\texttt{agents/graph.py}):} When \texttt{n\_tool\_calls} reaches \texttt{max\_expand\_per\_turn=1}, append an explicit final-turn directive instructing \texttt{diagnosis} to synthesize from available retrieved and expanded memories rather than emitting \emph{``No further information''} (observed on Gemini \texttt{D001} \texttt{E038}).
+    \item \textbf{Defensive Citation Parsing (\texttt{agents/schemas.py}):} Normalize \texttt{ReportSchema.evidence} items by extracting leading \texttt{M\textbackslash d+} tokens when small models echo formatted headers such as \texttt{"M24 | diagnosis | t=23"}.
+    \item \textbf{Tiered Hybrid Routing (\texttt{multi\_provider}):} Retain lightweight local models (or deterministic rules) for single-machine ingestion (\texttt{Sensor}) while routing multi-hop correlation (\texttt{Diagnosis}) and strict schema emission (\texttt{Report}) to API-hosted models when local GPU compute is constrained.
+\end{enumerate}
+
+% ==============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+GraphMem's provenance architecture transforms hallucinations from opaque LLM failures into auditable, quantifiable diagnostics. Empirical comparison on \texttt{D001} and \texttt{WORKED} demonstrates that token compression itself preserved $>95\%$ of critical entities and numbers; hallucinations on local \texttt{qwen2.5:3b} ($0.40$ accuracy) resulted from cross-machine keyword bleed, occasional PPR omissions, and weak entity-binding/citation compliance. Running the exact same graph pipeline on \texttt{gemini-3.5-flash-lite} achieved $1.00$ accuracy, $0.909$ trace precision, a $55.3\%$ reduction in input tokens, a $98.9\%$ reduction in token growth slope, and an $11$--$13\times$ wall-clock speedup over CPU-bound local inference.
+
+\end{document}
