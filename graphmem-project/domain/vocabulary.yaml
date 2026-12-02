@@ -4,12 +4,24 @@ machine_prefixes: [cnc, vmc, hmc, lathe, press, mill, grinder, robot, edm,
 
 components: [spindle, spindle bearing, bearing, coolant pump, coolant, servo motor, motor,
              ball screw, belt, drive belt, gearbox, chuck, coupling, fixture, lubrication unit,
-             hydraulic pump, sensor, vibration sensor, tool, encoder]
+             hydraulic pump, sensor, vibration sensor, tool, encoder,
+             # car plant
+             die, die set, shim, slide gib, lubrication pump, grease, steel coil,
+             electrode tip, weld controller, transformer, welding gun, tcp,
+             curing oven, oven burner, burner, dehumidifier, bell atomizer, atomizer,
+             nutrunner, conveyor chain, battery pack, guide tape, laser gauge, spray nozzle]
 symptoms: [vibration, overheating, temperature, noise, chatter, leakage, misalignment, wear,
-           tool breakage, current, speed fluctuation, pressure, imbalance]
+           tool breakage, current, speed fluctuation, pressure, imbalance,
+           # car plant
+           tonnage, tonnage imbalance, burrs, weld nugget, spatter, cold weld, position error,
+           cure temperature, paint defect, orange peel, film build, humidity, torque,
+           chain slack, elongation, battery charge, path deviation, safe stop, reject rate, water leak,
+           clear coat]
 maintenance: [replaced, replacement, service, interval, overdue, lubrication, calibration,
-              inspection, alignment, refill, oil level]
+              inspection, alignment, refill, oil level, tip dressing, die change, re-teach, master-part check]
 logistics: [delay, delivery, supplier, spare part]
+# Car plant process steps: links a defect found at inspection to the production logs of that step.
+process: [stamping, welding, painting, assembly]
 
 # Surface forms mapped to a vocabulary entry (after lowercasing).
 aliases:
@@ -35,6 +47,27 @@ aliases:
   lube: lubrication
   calibrated: calibration
   replace: replaced
+  # car plant
+  electrode cap: electrode tip
+  electrode caps: electrode tip
+  electrode tips: electrode tip
+  weld tip: electrode tip
+  tool centre point: tcp
+  tool center point: tcp
+  nut runner: nutrunner
+  bell cup: bell atomizer
+  film thickness: film build
+  nugget: weld nugget
+  nuggets: weld nugget
+  dies: die
+  gun crash: welding gun
+  stamped: stamping
+  welded: welding
+  weld seam: welding
+  painted: painting
+  assembled: assembly
+  cure hardness: cure temperature
+  off position: position error
 
 # Query expansion in R1: a matched term also seeds its related terms (weight 0.7).
 related:
@@ -42,6 +75,17 @@ related:
   temperature: [overheating]
   speed fluctuation: [speed]
   vibration: [vibration sensor]
+  weld nugget: [electrode tip, weld controller, welding]
+  position error: [welding]
+  tonnage: [die set]
+  burrs: [stamping, die set, steel coil]
+  cure temperature: [oven burner, burner, painting]
+  clear coat: [painting]
+  paint defect: [humidity, bell atomizer, painting]
+  film build: [painting]
+  torque: [nutrunner, assembly]
+  path deviation: [guide tape]
+  reject rate: [laser gauge]
 
 # Word pairs that signal contradiction for the heuristic NLI fallback.
 antonyms:

@@ -85,10 +85,27 @@ Each experiment directory gets `calls.jsonl`, `answers.jsonl`, `traces.jsonl`,
 `memory_stats.jsonl`, `decisions.jsonl`, `per_run.csv`, `summary.csv`, `stats.csv`
 (Wilcoxon vs graph) and `plots/`.
 
+## Car plant agents
+
+The car-plant scenarios add agents modelled on real car factories (sources in
+[docs/plant_agents.md](docs/plant_agents.md)):
+
+| Agent | Task | Gold answer / metric |
+|---|---|---|
+| Supervisor (Control Room) | Routes each request to a pipeline (model, keyword-rule fallback) | `supervisor_routing_acc` |
+| Quality Engineering (SPC) | Defect found at end-of-line on body B…/lot LOT-… → which machine made it, then Root Cause → Report | `spc_machine_acc`, `quality_report_acc` |
+| Production Control (Traceability) | Which lots did a machine process while faulty? | `lot_precision`, `lot_recall`, `lot_exact` |
+| Predictive Maintenance | Will a drifting measure reach its limit this shift, and when? | `predict_breach_acc`, `predict_eta_mae_min`, `predict_ok` |
+
+Each scenario is one shift (06:00-14:00): event times follow the event order, every 2 hours each
+body-line machine logs the production lots it processed, and the new answers go to `tasks.jsonl`.
+The memory keeps time-stamped readings taken at different times apart (merge "time guard").
+
 ## 3D factory UI
 
 A car plant where every zone (Press, Body, Paint, Powertrain, Final Assembly, Quality) has its
-own monitoring agent, plus Maintenance (History), Control Room (Diagnosis) and Reports. The
+own monitoring agent, plus the Control Room (Supervisor), Maintenance (History), Root Cause
+(Diagnosis), Quality Engineering, Production Control, Predictive Maintenance and Reports. The
 real pipeline runs on the server and streams every memory write, read and LLM call to the UI.
 
 ```powershell

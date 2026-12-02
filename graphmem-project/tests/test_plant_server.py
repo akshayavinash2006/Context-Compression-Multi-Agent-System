@@ -27,6 +27,29 @@ def test_plant_scenario_has_zone_agents(plant):
             assert e["zone"] in ZONES and e["gold"]["machine"] in ZONES[e["zone"]]["machines"]
 
 
+def test_plant_faults_are_zone_specific():
+    """A welding robot never gets a spindle fault, a paint booth never gets a weld fault, etc."""
+    from graphmem.models import ACTIONS, causes_for
+    seen = set()
+    for i in range(1, 21):
+        s = generate_plant(i, seed=42)
+        validate(s)
+        for e in s["events"]:
+            if e["type"] == "question" and e["gold"].get("root_cause", "none") != "none":
+                cause, machine = e["gold"]["root_cause"], e["gold"]["machine"]
+                assert cause in causes_for(machine), (machine, cause)
+                assert e["gold"]["action"] == ACTIONS[cause]
+                seen.add(cause)
+    assert {"weld_tip_wear", "oven_burner_fault", "torque_tool_drift"} & seen   # car-plant faults appear
+
+
+def test_report_schema_accepts_plant_causes():
+    from agents.schemas import ReportSchema, parse_report_text
+    assert ReportSchema(machine="rob-11", root_cause="weld_tip_wear", action="dress tips").root_cause == "weld_tip_wear"
+    rep = parse_report_text('{"machine": "PNT-3", "root_cause": "oven burner fault", "action": "x", "evidence": []}')
+    assert rep.root_cause == "oven_burner_fault" and rep.machine == "pnt-3"
+
+
 @pytest.mark.parametrize("mode", ["replay", "live"])
 def test_plant_pipeline_runs_with_zone_agents(cfg, plant, mode):
     mem = GraphMemory(cfg)
@@ -37,7 +60,11 @@ def test_plant_pipeline_runs_with_zone_agents(cfg, plant, mode):
     out = run_scenario(plant, mem, get_models(cfg, "mock"), log, cfg, mode=mode)
     writers = {w for m, d in mem.store.g.nodes(data=True) if d["type"] == "memory" for w in mem.store.writers(m)}
     assert writers & set(ZONES)
-    assert len(out["answers"]) == sum(e["type"] == "question" for e in plant["events"])
+    questions = [e for e in plant["events"] if e["type"] == "question"]
+    # root-cause questions end in a Report; traceability / predictive questions in a task answer
+    assert len(out["answers"]) == sum(e["gold"]["task"] in ("diagnosis", "quality") for e in questions)
+    assert {t["agent"] for t in out["tasks"]} == {"spc", "traceability", "predictive"} & {
+        {"quality": "spc"}.get(e["gold"]["task"], e["gold"]["task"]) for e in questions}
     assert events["write"] > 0 and events["read"] > 0 and events["llm"] > 0
     if mode == "live":
         agents = {t["agent"] for t in out["turns"]}

@@ -91,10 +91,18 @@ class MemoryBackend:
         return [{"agent": m["agent"], "turn": m["turn"], "text": m["text"], "event_id": m["event_id"]}] if m else []
 
     def trace(self, memory_id: str, max_depth: int = 6) -> dict:
-        """Flat stores keep no provenance graph; the cited IDs are the only link."""
+        """Flat stores keep no provenance graph; the cited IDs are the only link.
+
+        Each message is expanded once: in live mode uncited answers inherit every delivered ID, and
+        walking every path through that DAG grows exponentially with depth."""
+        seen: set[str] = set()
+
         def node(mid, depth, path):
             m = self.by_id[mid]
-            parents = [p for p in m["derived_from"] if p in self.by_id and p not in path and p != mid]
+            seen.add(mid)
+            parents = [p for p in m["derived_from"] if p in self.by_id and p not in path and p != mid
+                       and p not in seen]
+            seen.update(parents)
             return {"id": mid, "text": m["text"], "agents": [m["agent"]], "kind": m["kind"], "turn": m["turn"],
                     "originals": [{"agent": m["agent"], "turn": m["turn"], "text": m["text"],
                                    "event_id": m["event_id"]}],

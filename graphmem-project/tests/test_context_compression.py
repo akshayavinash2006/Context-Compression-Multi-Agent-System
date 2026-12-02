@@ -47,3 +47,13 @@ def test_invalid_ratio_rejected_and_overflow_exposed():
 
 def test_validation_reports_missing_fact():
     assert "7.2" in ContextCompressor._missing("CNC-3 measured 7.2 mm/s", "CNC-3 measured 6 mm/s")
+
+
+def test_memory_lines_stay_on_separate_lines():
+    """Each '[M12 | agent | t=3] ...' fact must stay on its own line after compression."""
+    lines = [f"[M{i} | history | t={i}] Maintenance log: the ROB-{i} electrode tips were last dressed "
+             f"{300 + i} welds ago and the dressing interval is 250 welds, which is the plant standard."
+             for i in range(1, 9)]
+    out, _ = compressor(0.3)("\n".join(lines), task="Why are ROB-3 welds failing?")
+    for line in out.splitlines():
+        assert line.count("[M") <= 1, line

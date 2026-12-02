@@ -112,7 +112,10 @@ class ContextCompressor:
         # Iteratively compact the selected/residual representation while guarding facts.
         for _ in range(max(0, self.max_iterations - 1)):
             if self.count_tokens(result) <= budget: break
-            compact = rule.compress_prompt(result, rate=.5)["compressed_prompt"]
+            # Compact line by line: the rule compressor joins words with spaces and would
+            # otherwise merge all "[M12 | agent | t=3] ..." memory lines into one.
+            compact = "\n".join(rule.compress_prompt(line, rate=.5)["compressed_prompt"].strip()
+                                for line in result.splitlines() if line.strip())
             if compact == result or not self._safe(result, compact): break
             result = compact
         missing = self._missing(text, result)

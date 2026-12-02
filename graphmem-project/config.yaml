@@ -67,7 +67,7 @@ merge:                             # W3
   top_candidates_nli: 3
   # Weighted Jaccard uses domain keywords (IDs, vocabulary, NER) when a memory has any;
   # free key phrases vary with wording and would block merging of paraphrases.
-  jaccard_kinds: [machine, po, component, symptom, maintenance, logistics, entity]
+  jaccard_kinds: [machine, po, component, symptom, maintenance, logistics, process, entity]
 
 notify:                            # W4
   enabled: true

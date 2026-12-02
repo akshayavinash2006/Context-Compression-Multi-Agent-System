@@ -1,11 +1,11 @@
 import { AnimatePresence, motion } from "framer-motion";
-import { ZONE_BY_ID, zoneFor } from "../layout";
+import { ZONE_BY_ID, roleOf, zoneFor } from "../layout";
 import { STATUS_COLOR, STATUS_LABEL } from "../status";
 import { decisionColor, useStore } from "../store";
 import { readable } from "../report";
 import { ReportCard } from "./ReportCard";
 
-const ROLE_OF = (id: string) => (["history", "diagnosis", "report"].includes(id) ? id : "sensor");
+const ROLE_OF = roleOf;
 
 export function AgentSheet({ id, onClose }: { id: string; onClose?: () => void }) {
   const { agents, models, commits, memories, answers, set } = useStore();

@@ -4,6 +4,7 @@ python -m eval.run_experiment --conditions full,window,summary,vector,graph \
        --scenarios data/scenarios/dev --seeds 42 --preset mock --out results/dev_mock
 
 Ablations are conditions too: graph:no_ppr, graph:no_merge, graph:budget=100, ... (plan §18).
+Communication methods are modifiers too: graph:mcp, graph:token (default: prompt), see comm/.
 """
 from __future__ import annotations
 
@@ -29,7 +30,18 @@ ABLATIONS = {
     "no_read_skip": {"retrieval.skip_already_read": False},
     "no_push": {"notify.enabled": False},
     "no_mmr": {"retrieval.mmr_lambda": 1.0},
+    "no_ctx_compression": {"compression.context_ratio": 1.0},
 }
+COMM = {"prompt", "mcp", "token"}
+
+
+def parse_comm(cond: str) -> str:
+    """'graph:mcp+budget=200' -> 'mcp'; no communication modifier -> 'prompt'."""
+    mods = cond.partition(":")[2].split("+")
+    found = [m for m in mods if m in COMM]
+    if len(found) > 1:
+        raise ValueError(f"pick one communication method in {cond!r}")
+    return found[0] if found else "prompt"
 
 
 def parse_condition(cond: str) -> tuple[str, dict, int | None]:
@@ -37,12 +49,14 @@ def parse_condition(cond: str) -> tuple[str, dict, int | None]:
     name, _, mods = cond.partition(":")
     overrides, budget = {}, None
     for m in filter(None, mods.split("+")):
+        if m in COMM:
+            continue                        # communication method, see parse_comm
         if m.startswith("budget="):
             budget = int(m.split("=", 1)[1])
         elif m in ABLATIONS:
             overrides.update(ABLATIONS[m])
         else:
-            raise ValueError(f"unknown modifier {m!r}; choose from {list(ABLATIONS)} or budget=N")
+            raise ValueError(f"unknown modifier {m!r}; choose from {list(ABLATIONS)}, {sorted(COMM)} or budget=N")
     return name, overrides, budget
 
 
@@ -88,7 +102,7 @@ def run_one(cond: str, scenario: dict, seed: int, cfg_base, preset: str, mode: s
             tracker = None
     t0 = time.perf_counter()
     final = run_scenario(scenario, backend, models, logger, cfg, mode=mode, checkpointer=checkpointer,
-                         thread_id=f"{cond}-{sid}-{seed}", token_budget=budget)
+                         thread_id=f"{cond}-{sid}-{seed}", token_budget=budget, comm=parse_comm(cond))
     wall = time.perf_counter() - t0
     kg = tracker.stop() if tracker else None
 
@@ -103,6 +117,9 @@ def run_one(cond: str, scenario: dict, seed: int, cfg_base, preset: str, mode: s
             if name == "graph":
                 with open(out / "traces.jsonl", "a", encoding="utf-8") as g:
                     g.write(json.dumps({**key, "event_id": a["event_id"], "trace": tr}, default=str) + "\n")
+    with open(out / "tasks.jsonl", "a", encoding="utf-8") as f:     # Quality/SPC, Traceability, Predictive
+        for t in final.get("tasks", []):
+            f.write(json.dumps({**key, **t}, default=str) + "\n")
     with open(out / "memory_stats.jsonl", "a", encoding="utf-8") as f:
         for m in final.get("maintenance_log", []):
             f.write(json.dumps({**key, **m}, default=str) + "\n")
@@ -115,7 +132,8 @@ def run_one(cond: str, scenario: dict, seed: int, cfg_base, preset: str, mode: s
             if not t.get("replay"):
                 f.write(json.dumps({**key, **t}, default=str) + "\n")
     with open(out / "runs.jsonl", "a", encoding="utf-8") as f:
-        f.write(json.dumps({**key, "wall_s": round(wall, 3), "emissions_kg": kg,
+        f.write(json.dumps({**key, "wall_s": round(wall, 3), "emissions_kg": kg, "comm": parse_comm(cond),
+                            **final.get("comm_stats", {}),
                             "models": {r: c.primary for r, c in models.items()}}) + "\n")
     return final
 
@@ -145,7 +163,7 @@ def main(argv=None):
     mode = args.mode or cfg.experiment.mode
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    for f in ("calls", "answers", "traces", "memory_stats", "decisions", "turns", "runs", "failures"):
+    for f in ("calls", "answers", "tasks", "traces", "memory_stats", "decisions", "turns", "runs", "failures"):
         (out / f"{f}.jsonl").unlink(missing_ok=True)
     cached = enable_llm_cache(cfg, preset)
     print(f"preset={preset} mode={mode} llm_cache={cached}")

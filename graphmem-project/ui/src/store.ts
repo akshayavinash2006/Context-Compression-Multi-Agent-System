@@ -8,6 +8,14 @@ export interface WriteMsg { turn: number; agent: string; event_id?: string; deci
 export interface ReadMsg { turn: number; agent: string; query: string; memory_ids: string[]; tokens_used: number; budget?: number; fallback?: string | null; full_history_tokens: number }
 export interface LlmMsg { agent: string; turn: number; provider?: string; model?: string; input_tokens: number; output_tokens?: number; latency_s?: number; tool_calls?: number; error?: string | null; fallback_used?: boolean }
 export interface Report { machine: string; root_cause: string; action: string; evidence: string[] }
+// Quality/SPC, Traceability or Predictive answer (car plant agents).
+export interface TaskMsg {
+  event_id: string; agent: "spc" | "traceability" | "predictive"; task: string; question: string; answer: string;
+  parsed: { machine?: string; lots?: string[]; will_breach?: boolean; eta_min?: number | null };
+  gold: { source_machine?: string; lots?: string[]; will_breach?: boolean; eta?: string | null };
+  memory_id: string; turn: number; correct: boolean;
+}
+export const TASK_LABEL: Record<string, string> = { spc: "Quality engineering", traceability: "Traceability", predictive: "Predictive maintenance" };
 export interface AnswerMsg { event_id: string; question: string; gold: { machine: string; root_cause: string; action: string; supporting_events: string[] }; hops?: number; report: Report; report_memory_id: string; diagnosis_memory_id: string; diagnosis: string; turn: number; correct: boolean }
 
 export type AgentStatus = "idle" | "writing" | "reading" | "thinking";
@@ -73,7 +81,8 @@ interface State {
   counts: { create: number; merge: number; update: number; append: number; active: number; superseded: number; origTokens: number; storedTokens: number };
   question?: { text: string; eventId: string; zone?: string | null };
   answers: AnswerMsg[];
-  starting: boolean;        // Start pressed, waiting for the server to prepare the run
+  tasks: TaskMsg[];
+  starting: boolean;       // Start pressed, waiting for the server to prepare the run
   startedAt?: number;       // performance.now() when the run began
   finishedAt?: number;
   cfg: RunConfig;
@@ -96,7 +105,7 @@ const runReset = {
   turn: 0, totalEvents: 0, agents: {} as Record<string, AgentState>, packets: [] as Packet[], feed: [] as FeedItem[],
   tokens: [] as TokenPoint[], contextFlows: [] as ContextFlow[], memories: {} as Record<string, MemInfo>, commits: {} as Record<string, Commit[]>, graphCum: 0, fullCum: 0, lastRead: {} as Record<string, ReadMsg>,
   counts: { create: 0, merge: 0, update: 0, append: 0, active: 0, superseded: 0, origTokens: 0, storedTokens: 0 },
-  question: undefined, answers: [] as AnswerMsg[], openMemory: undefined, openTrace: undefined, error: undefined,
+  question: undefined, answers: [] as AnswerMsg[], tasks: [] as TaskMsg[], openMemory: undefined, openTrace: undefined, error: undefined,
 };
 
 export const useStore = create<State>((set, get) => ({
@@ -139,7 +148,7 @@ export const useStore = create<State>((set, get) => ({
         const patch: Partial<State> = { turn: m.turn as number };
         if (ev.type === "question") {
           patch.question = { text: ev.text, eventId: ev.id, zone: ev.zone };
-          patch.feed = feed({ turn: m.turn as number, kind: "question", agent: "diagnosis", text: ev.text, tag: "QUESTION", tagColor: "#f472b6" });
+          patch.feed = feed({ turn: m.turn as number, kind: "question", agent: "supervisor", text: ev.text, tag: "QUESTION", tagColor: "#f472b6" });
         }
         set(patch);
         break;
@@ -235,6 +244,24 @@ export const useStore = create<State>((set, get) => ({
         set({ answers: [...s.answers, a], question: undefined,
           feed: feed({ turn: a.turn, kind: "answer", agent: "report", text: `${a.report.machine}: ${a.report.root_cause} (expected ${a.gold.root_cause})`,
             tag: a.correct ? "CORRECT" : "WRONG", tagColor: a.correct ? "#4ade80" : "#f87171", memoryId: a.report_memory_id }) });
+        break;
+      }
+      case "route": {                       // the Control Room (Supervisor) picked a pipeline
+        const first: Record<string, string> = { diagnosis: "diagnosis", quality: "spc", traceability: "traceability", predictive: "predictive" };
+        const to = first[m.route as string] ?? "diagnosis";
+        set({ packets: [...s.packets, packet("supervisor", to, "#fb7185")],
+          feed: feed({ turn: m.turn as number, kind: "route", agent: "supervisor", text: `routed to ${m.route}${m.method === "rules" ? " (keyword rules)" : ""}`,
+            tag: "ROUTE", tagColor: "#fb7185" }) });
+        break;
+      }
+      case "task": {
+        const k = m as unknown as TaskMsg;
+        const shown = k.agent === "spc" ? `traced to ${k.parsed.machine || "?"} (expected ${k.gold.source_machine})`
+          : k.agent === "traceability" ? `lots ${(k.parsed.lots ?? []).join(", ") || "none"} (expected ${(k.gold.lots ?? []).join(", ")})`
+          : k.answer;
+        set({ tasks: [...s.tasks, k], question: k.agent === "spc" ? s.question : undefined,
+          feed: feed({ turn: k.turn, kind: "task", agent: k.agent, text: shown, tag: k.correct ? "CORRECT" : "WRONG",
+            tagColor: k.correct ? "#4ade80" : "#f87171", memoryId: k.memory_id }) });
         break;
       }
       case "done":

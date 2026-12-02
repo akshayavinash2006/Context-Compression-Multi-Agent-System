@@ -31,8 +31,55 @@ def canonical_events(scenario: dict) -> dict[str, str]:
     return {e["id"]: e.get("duplicate_of") or e["id"] for e in scenario["events"]}
 
 
-def run_metrics(key: tuple, calls, answers, turns, decisions, stats, runs, scenario) -> dict:
+def plant_task_metrics(answers, turns, tasks) -> dict:
+    """Car-plant agents: Supervisor routing, Quality/SPC, Traceability and Predictive maintenance."""
+    r: dict = {}
+    sup = [t for t in turns if t.get("agent") == "supervisor" and t.get("gold_route")]
+    if sup:
+        r["supervisor_routing_acc"] = float(np.mean([t["route"] == t["gold_route"] for t in sup]))
+        r["supervisor_rules_fallback"] = float(np.mean([t.get("route_method") == "rules" for t in sup]))
+    by_task: dict[str, list[bool]] = {}
+    for a in answers:
+        rep, gold = a.get("report") or {}, a.get("gold") or {}
+        ok = rep.get("root_cause") == gold.get("root_cause") and \
+            normalize_machine(rep.get("machine")) == normalize_machine(gold.get("machine"))
+        by_task.setdefault(gold.get("task", "diagnosis"), []).append(ok)
+    if "quality" in by_task:                          # cross-zone: defect at end-of-line -> upstream machine
+        r["quality_report_acc"] = float(np.mean(by_task["quality"]))
+    if "diagnosis" in by_task and len(by_task) > 1:
+        r["diagnosis_report_acc"] = float(np.mean(by_task["diagnosis"]))
+    spc = [t for t in tasks if t.get("agent") == "spc"]
+    if spc:
+        r["spc_machine_acc"] = float(np.mean([t["parsed"].get("machine") == t["gold"].get("source_machine")
+                                              for t in spc]))
+    tr = [t for t in tasks if t.get("agent") == "traceability"]
+    if tr:
+        tp = fp = fn = 0
+        for t in tr:
+            pred, gold = set(t["parsed"].get("lots", [])), set(t["gold"].get("lots", []))
+            tp, fp, fn = tp + len(pred & gold), fp + len(pred - gold), fn + len(gold - pred)
+        r["lot_precision"] = tp / (tp + fp) if tp + fp else np.nan
+        r["lot_recall"] = tp / (tp + fn) if tp + fn else np.nan
+        r["lot_exact"] = float(np.mean([set(t["parsed"].get("lots", [])) == set(t["gold"].get("lots", []))
+                                        for t in tr]))
+    pm = [t for t in tasks if t.get("agent") == "predictive"]
+    if pm:
+        breach = [t["parsed"].get("will_breach") == t["gold"].get("will_breach") for t in pm]
+        errs = [abs(t["parsed"]["eta_min"] - t["gold"]["eta_min"]) for t in pm
+                if t["gold"].get("will_breach") and t["parsed"].get("eta_min") is not None]
+        r["predict_breach_acc"] = float(np.mean(breach))
+        r["predict_eta_mae_min"] = float(np.mean(errs)) if errs else np.nan
+        r["predict_ok"] = float(np.mean([
+            b and (not t["gold"].get("will_breach") or abs(t["parsed"]["eta_min"] - t["gold"]["eta_min"]) <= 30)
+            for b, t in zip(breach, pm)]))           # right call, and the time within 30 minutes
+    return r
+
+
+def run_metrics(key: tuple, calls, answers, turns, decisions, stats, runs, scenario, tasks=None) -> dict:
     r: dict = dict(zip(KEY, key))
+    tasks = tasks or []
+    sup_turns = [t for t in turns if t.get("agent") == "supervisor"]
+    turns = [t for t in turns if t.get("agent") != "supervisor"]    # routing turns read no memory
     # ---- cost ----
     r["calls"] = len(calls)
     r["tokens_per_task"] = int(sum(c["input_tokens"] for c in calls))
@@ -73,6 +120,19 @@ def run_metrics(key: tuple, calls, answers, turns, decisions, stats, runs, scena
                                               for t in cited_turns])) if cited_turns else np.nan
     r["context_tokens_per_turn"] = float(np.mean([t["context_tokens"] for t in turns])) if turns else np.nan
     r["expand_rate"] = sum(c.get("tool_calls", 0) for c in calls if c.get("agent") != "report") / max(1, len(calls))
+    # ---- communication method (comm/: prompt | mcp | token) ----
+    run = runs[0] if runs else {}
+    r["comm"] = run.get("comm", "prompt")
+    r["calls_per_question"] = len([c for c in calls if c.get("agent") in ("diagnosis", "report")]) / max(1, len(answers))
+    r["tokens_per_question"] = sum(c["input_tokens"] + (c.get("output_tokens") or 0) for c in calls
+                                   if c.get("agent") in ("diagnosis", "report")) / max(1, len(answers))
+    r["mcp_requests"] = run.get("mcp_requests", 0)
+    r["mcp_kb"] = run.get("mcp_bytes", 0) / 1024
+    coded = [t for t in turns if t.get("coded_context_tokens") is not None]
+    if coded:
+        plain = sum(t["plain_context_tokens"] for t in coded)
+        r["code_saving"] = 1 - sum(t["coded_context_tokens"] for t in coded) / plain if plain else np.nan
+        r["legend_tokens_per_turn"] = float(np.mean([t.get("legend_tokens", 0) for t in coded]))
     # ---- storage / compression ----
     final = next((s for s in stats if s.get("final")), {})
     r["active_memories"] = final.get("active_memories")
@@ -104,6 +164,8 @@ def run_metrics(key: tuple, calls, answers, turns, decisions, stats, runs, scena
     # ---- merge / update / routing (graph memory only) ----
     if decisions:
         r.update(merge_routing_metrics(decisions, scenario))
+    # ---- car plant agents ----
+    r.update(plant_task_metrics(answers, sup_turns, tasks))
     return r
 
 
@@ -148,13 +210,14 @@ def group(rows: list[dict]) -> dict[tuple, list[dict]]:
 def per_run_table(out: Path) -> pd.DataFrame:
     scenarios = json.loads((out / "scenarios.json").read_text(encoding="utf-8"))
     logs = {n: group(read_jsonl(out / f"{n}.jsonl"))
-            for n in ("calls", "answers", "turns", "decisions", "memory_stats", "runs")}
+            for n in ("calls", "answers", "turns", "decisions", "memory_stats", "runs", "tasks")}
     keys = sorted(set(logs["runs"]) | set(logs["answers"]))
     rows = []
     for k in keys:
         rows.append(run_metrics(k, logs["calls"].get(k, []), logs["answers"].get(k, []),
                                 logs["turns"].get(k, []), logs["decisions"].get(k, []),
-                                logs["memory_stats"].get(k, []), logs["runs"].get(k, []), scenarios[k[1]]))
+                                logs["memory_stats"].get(k, []), logs["runs"].get(k, []), scenarios[k[1]],
+                                logs["tasks"].get(k, [])))
     return pd.DataFrame(rows)
 
 
@@ -162,7 +225,13 @@ SUMMARY_COLS = ["tokens_per_task", "growth_slope", "accuracy", "multihop_acc", "
                 "latency_per_question_s", "unnecessary_context", "citation_rate", "expand_rate",
                 "context_tokens_per_turn", "stored_tokens", "compression_ratio", "trace_precision",
                 "trace_recall", "merge_precision", "merge_recall", "update_precision", "update_recall",
-                "routing_precision", "routing_recall", "emissions_kg"]
+                "routing_precision", "routing_recall", "emissions_kg",
+                "output_tokens", "calls_per_question", "tokens_per_question", "mcp_requests", "mcp_kb",
+                "code_saving", "legend_tokens_per_turn", "wall_s",
+                # car plant agents
+                "supervisor_routing_acc", "supervisor_rules_fallback", "diagnosis_report_acc",
+                "quality_report_acc", "spc_machine_acc", "lot_precision", "lot_recall", "lot_exact",
+                "predict_breach_acc", "predict_eta_mae_min", "predict_ok"]
 
 
 def summarise(df: pd.DataFrame) -> pd.DataFrame:
@@ -184,5 +253,7 @@ def compute_all(out: str | Path) -> pd.DataFrame:
     except Exception as e:  # too few runs for a test
         (out / "stats.csv").write_text(f"not computed: {e}\n", encoding="utf-8")
     view = [c for c in ["tokens_per_task_mean", "accuracy_mean", "multihop_acc_mean", "unnecessary_context_mean",
-                        "trace_precision_mean", "trace_recall_mean", "stored_tokens_mean"] if c in summ]
+                        "trace_precision_mean", "trace_recall_mean", "stored_tokens_mean",
+                        "supervisor_routing_acc_mean", "spc_machine_acc_mean", "quality_report_acc_mean",
+                        "lot_exact_mean", "predict_ok_mean"] if c in summ]
     return summ[view].round(3)

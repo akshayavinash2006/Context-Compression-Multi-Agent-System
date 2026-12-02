@@ -1,9 +1,15 @@
-"""Agent subgraph + orchestrator StateGraph (plan §13.5).
+r"""Agent subgraph + orchestrator StateGraph (plan §13.5).
 
 Agent subgraph:  read_context -> call_model -(tool call)-> tools (ToolNode) -> call_model
                                            \-(answer)----> parse_citations -> write_answer
-Orchestrator:    next_event -> replay_write | sensor | history | diagnosis -> report
+Orchestrator:    next_event -> replay_write | sensor | history          (observations)
+                            -> supervisor -> diagnosis -> report        (machine problem)
+                                          -> spc -> diagnosis -> report (defect found at inspection)
+                                          -> traceability               (lots made while faulty)
+                                          -> predictive                 (when will a trend hit its limit)
                  -> maintenance? -> next_event ... -> END
+The Supervisor (plant control room, like the Siemens orchestrator agent / PROSA staff holon)
+asks its model which pipeline a request needs and falls back to keyword rules.
 
 Runtime objects (memory backend, model chains, call logger) travel in
 config["configurable"], so one compiled graph serves every experimental condition.
@@ -15,23 +21,29 @@ import re
 import sqlite3
 from typing import Annotated, Any, TypedDict
 
-from langchain_core.messages import AIMessage, AnyMessage
+from langchain_core.messages import AIMessage, AnyMessage, ToolMessage
 from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from langgraph.graph.message import add_messages
 from langgraph.prebuilt import ToolNode, tools_condition
 
-from agents.prompts import (AGENT_PROMPT, DIAGNOSIS_TASK, HISTORY_TASK, REPORT_TASK, ROLES,
-                            SENSOR_TASK, role_for, task_kind)
+from agents.prompts import (AGENT_PROMPT, DIAGNOSIS_TASK, HISTORY_TASK, MCP_PROMPT, PIPELINE_AGENTS,
+                            PREDICT_TASK, REPORT_TASK, ROLES, SENSOR_TASK, SPC_TASK, SUPERVISOR_PROMPT,
+                            TOKEN_PROMPT, TRACE_TASK, parse_route, role_for, route_by_rules, task_kind)
 from agents.schemas import ReportSchema, parse_report_text
+from agents.task_parsers import parse_lots, parse_machine, parse_prediction
 from graphmem.config import resolve_path
 from graphmem.lc import MEMORY_TOOLS
 from graphmem.models import format_memory_line, normalize_machine
 from graphmem.context_compression import ContextCompressor
 
 CITE = re.compile(r"\[(M\d+)\]")
+LINE_ID = re.compile(r"^\[(M\d+)[\] |]", re.M)        # IDs of memory lines in tool results (MCP mode)
 AGENT_FOR_EVENT = {"sensor_reading": "sensor", "operator_note": "sensor", "maintenance": "history",
-                   "spec": "history", "question": "diagnosis"}
+                   "spec": "history", "question": "supervisor",
+                   # car plant: written by the zone agent that produced them
+                   "production_log": "sensor", "quality_check": "sensor", "trend_reading": "sensor"}
+TASK_AGENTS = ("spc", "traceability", "predictive")
 
 
 def _rt(config: RunnableConfig) -> dict:
@@ -52,6 +64,93 @@ def _text(content: Any) -> str:
         content = " ".join(p.get("text", "") if isinstance(p, dict) else str(p) for p in content
                            if not (isinstance(p, dict) and p.get("type") in ("thinking", "reasoning")))
     return strip_reasoning(str(content or ""))
+
+
+# ======================= communication methods (comm/) =======================
+def _make_compressor(mem, cfg) -> ContextCompressor:
+    return ContextCompressor(
+        mem.count_tokens, target_ratio=cfg.compression.get("context_ratio", 0.30),
+        weights=dict(cfg.compression.get("context_weights", {})) or None,
+        max_iterations=cfg.compression.get("context_max_iterations", 2))
+
+
+def _task_for(agent: str, query: str) -> str:
+    return {"sensor": SENSOR_TASK, "history": HISTORY_TASK, "diagnosis": DIAGNOSIS_TASK, "report": REPORT_TASK,
+            "spc": SPC_TASK, "traceability": TRACE_TASK, "predictive": PREDICT_TASK,
+            }[task_kind(agent)].format(text=query, question=query)
+
+
+def _encode_tokens(codec, count, context_text: str, compression_meta: dict) -> tuple[str, str, dict]:
+    """Token protocol: same (compressed) facts, written as compact codes plus a legend."""
+    coded = codec.encode_context(context_text) if context_text else ""
+    legend = codec.legend(coded)
+    meta = dict(compression_meta)
+    meta["plain_tokens"] = compression_meta.get("tokens", count(context_text))
+    meta["coded_tokens"] = count(coded)
+    meta["legend_tokens"] = count(legend)
+    meta["tokens"] = meta["coded_tokens"] + meta["legend_tokens"]
+    return coded, legend, meta
+
+
+def _read_context_mcp(s: dict, rt: dict) -> dict:
+    """MCP: the agent starts without memory and pulls it through MCP tools.
+
+    Report uses structured output (no tool calls in the same request), so its host reads the
+    context over MCP on its behalf and adds the Diagnosis hand-off, like the prompt method does.
+    """
+    mem, agent, ev = rt["memory"], s["agent"], s["event"]
+    query, h = ev["text"], s.get("handoff")
+    task = _task_for(agent, query)
+    role = role_for(agent, rt.get("zones"))
+    budget = rt.get("token_budget") or rt["cfg"].retrieval.token_budget_default
+    context_text, delivered, n_calls = "", [], 0
+    if task_kind(agent) == "report":
+        context_text = rt["mcp"].call_tool("search_memory", {"query": query}, agent=agent, token_budget=budget)
+        n_calls = 1
+        if context_text.startswith("(no facts"):
+            context_text = ""
+        delivered = LINE_ID.findall(context_text)
+        if h:
+            line = format_memory_line(h["memory_id"], h.get("agent", "diagnosis"), h["turn"], h["text"])
+            context_text = line + ("\n" + context_text if context_text else "")
+            delivered = [h["memory_id"]] + [m for m in delivered if m != h["memory_id"]]
+            if hasattr(mem, "emit"):
+                mem.emit("context_flow", {"from": h.get("agent", "diagnosis"), "to": agent,
+                                          "memory_ids": [h["memory_id"]],
+                                          "tokens": mem.count_tokens(context_text), "turn": h["turn"]})
+        msgs = AGENT_PROMPT.format_messages(role=role["role"], role_description=role["description"],
+                                            context=context_text or "(no facts available)", task=task)
+    else:
+        msgs = MCP_PROMPT.format_messages(role=role["role"], role_description=role["description"],
+                                          context="", task=task)
+    rt["logger"].set_context(turn=mem.now, agent=agent, event_id=ev.get("id"))
+    tokens = mem.count_tokens(context_text)
+    meta = {"memory_ids": delivered, "tokens_used": tokens, "original_reference": delivered,
+            "mcp_calls": n_calls,
+            "context_compression": {"tokens": tokens, "original_tokens": tokens, "ratio": 1.0, "retention": 1.0,
+                                    "latency_s": 0.0, "warning": None}}
+    return {"context": meta, "delivered": delivered, "messages": msgs, "task": task, "n_tool_calls": 0}
+
+
+def _run_tools_mcp(s: dict, rt: dict) -> dict:
+    """Executes the model's tool calls as MCP `tools/call` requests; tracks what was delivered."""
+    bridge, agent = rt["mcp"], s["agent"]
+    budget = rt.get("token_budget") or rt["cfg"].retrieval.token_budget_default
+    delivered = list(s.get("delivered", []))
+    ctx = dict(s.get("context") or {})
+    msgs = []
+    for tc in s["messages"][-1].tool_calls:
+        if tc["name"] in bridge.tool_names:
+            text = bridge.call_tool(tc["name"], tc.get("args") or {}, agent=agent, token_budget=budget)
+        else:
+            text = f"Unknown tool {tc['name']}. Available: {sorted(bridge.tool_names)}"
+        delivered += [m for m in LINE_ID.findall(text) if m not in delivered]
+        ctx["tokens_used"] = ctx.get("tokens_used", 0) + rt["memory"].count_tokens(text)
+        ctx["mcp_calls"] = ctx.get("mcp_calls", 0) + 1
+        msgs.append(ToolMessage(content=text, tool_call_id=tc["id"], name=tc["name"]))
+    ctx["memory_ids"] = ctx["original_reference"] = delivered
+    return {"messages": msgs, "n_tool_calls": s.get("n_tool_calls", 0) + 1, "delivered": delivered,
+            "context": ctx}
 
 
 # ======================= agent subgraph =======================
@@ -76,18 +175,19 @@ def build_agent_graph():
     def read_context(s: AgentState, config: RunnableConfig):
         rt = _rt(config)
         mem, cfg, agent = rt["memory"], rt["cfg"], s["agent"]
+        comm = rt.get("comm", "prompt")
         ev = s["event"]
         query = ev["text"]
+        if comm == "mcp":
+            return _read_context_mcp(s, rt)
         ctx = mem.read(agent, query, token_budget=rt.get("token_budget") or cfg.retrieval.token_budget_default)
         context_text, delivered = ctx.context_text, list(ctx.memory_ids)
         h = s.get("handoff")
         if h:                                       # explicit hand-off, same for every condition
-            line = format_memory_line(h["memory_id"], "diagnosis", h["turn"], h["text"])
+            line = format_memory_line(h["memory_id"], h.get("agent", "diagnosis"), h["turn"], h["text"])
             context_text = line + ("\n" + context_text if context_text else "")
             delivered = [h["memory_id"]] + [m for m in delivered if m != h["memory_id"]]
-        task = {"sensor": SENSOR_TASK.format(text=query), "history": HISTORY_TASK.format(text=query),
-                "diagnosis": DIAGNOSIS_TASK.format(question=query),
-                "report": REPORT_TASK.format(question=query)}[task_kind(agent)]
+        task = _task_for(agent, query)
         role = role_for(agent, rt.get("zones"))
         context_compressor = ContextCompressor(
             mem.count_tokens, target_ratio=cfg.compression.get("context_ratio", 0.30),
@@ -96,11 +196,18 @@ def build_agent_graph():
         context_text, compression_meta = context_compressor(
             context_text, task=task, metadata={"reference": delivered})
         if h and hasattr(mem, "emit"):
-            mem.emit("context_flow", {"from": "diagnosis", "to": agent,
+            mem.emit("context_flow", {"from": h.get("agent", "diagnosis"), "to": agent,
                                        "memory_ids": [h["memory_id"]],
                                        "tokens": compression_meta["tokens"], "turn": h["turn"]})
-        msgs = AGENT_PROMPT.format_messages(role=role["role"], role_description=role["description"],
-                                            context=context_text or "(no facts available)", task=task)
+        if comm == "token":
+            context_text, legend, compression_meta = _encode_tokens(rt["codec"], mem.count_tokens,
+                                                                    context_text, compression_meta)
+            msgs = TOKEN_PROMPT.format_messages(role=role["role"], role_description=role["description"],
+                                                legend=legend or "(none)",
+                                                context=context_text or "(no facts available)", task=task)
+        else:
+            msgs = AGENT_PROMPT.format_messages(role=role["role"], role_description=role["description"],
+                                                context=context_text or "(no facts available)", task=task)
         rt["logger"].set_context(turn=mem.now, agent=agent, event_id=ev.get("id"))
         context_meta = ctx.to_dict()
         context_meta["context_compression"] = compression_meta
@@ -126,7 +233,10 @@ def build_agent_graph():
             report.evidence = [str(e).strip("[] ") for e in report.evidence]
             msg = AIMessage(content=report.model_dump_json())
             return {"messages": [msg], "report": report.model_dump(), "call_meta": meta}
-        tools = MEMORY_TOOLS if s.get("n_tool_calls", 0) < cap else None
+        if rt.get("comm") == "mcp":                 # search + up to `cap` expansions, all over MCP
+            tools = rt["mcp"].tool_schemas if s.get("n_tool_calls", 0) < cap + 1 else None
+        else:
+            tools = MEMORY_TOOLS if s.get("n_tool_calls", 0) < cap else None
         out, meta = chain.invoke(s["messages"], tools=tools, config=cb)
         if not isinstance(out, AIMessage):
             out = AIMessage(content=_text(getattr(out, "content", out)))
@@ -143,8 +253,15 @@ def build_agent_graph():
     tool_node = ToolNode(MEMORY_TOOLS)
 
     def run_tools(s: AgentState, config: RunnableConfig):
+        rt = _rt(config)
+        if rt.get("comm") == "mcp":
+            return _run_tools_mcp(s, rt)
         out = tool_node.invoke(s, config)
-        return {"messages": out["messages"], "n_tool_calls": s.get("n_tool_calls", 0) + 1}
+        msgs = out["messages"]
+        if rt.get("comm") == "token":               # expanded originals travel in the compact format too
+            msgs = [ToolMessage(content=rt["codec"].encode_context(str(m.content)), tool_call_id=m.tool_call_id,
+                                name=m.name) if isinstance(m, ToolMessage) else m for m in msgs]
+        return {"messages": msgs, "n_tool_calls": s.get("n_tool_calls", 0) + 1}
 
     def parse_citations(s: AgentState):
         delivered = s.get("delivered", [])
@@ -188,13 +305,64 @@ class RunState(TypedDict, total=False):
     turn: int
     current: dict | None
     last: dict                                   # last Diagnosis output (for Report)
+    last_spc: dict | None                        # Quality/SPC output for the current request (for Diagnosis)
+    route: str                                   # pipeline the Supervisor chose for the current request
     answers: Annotated[list[dict], operator.add]
+    tasks: Annotated[list[dict], operator.add]   # Quality/SPC, Traceability and Predictive answers
     turns: Annotated[list[dict], operator.add]   # per agent turn summary (for metrics/demo)
     maintenance_log: Annotated[list[dict], operator.add]
 
 
+def _task_record(name: str, ev: dict, out: dict, turn: int) -> dict:
+    """One Quality/SPC, Traceability or Predictive answer with the fields the metrics compare."""
+    answer = out["answer"]
+    parsed = {"spc": lambda: {"machine": parse_machine(answer)},
+              "traceability": lambda: {"lots": parse_lots(answer)},
+              "predictive": lambda: parse_prediction(answer)}[name]()
+    return {"event_id": ev["id"], "agent": name, "task": (ev.get("gold") or {}).get("task"),
+            "question": ev["text"], "gold": ev.get("gold"), "answer": answer, "parsed": parsed,
+            "cited": out.get("cited", []), "memory_id": out["memory_id"], "turn": turn}
+
+
+LOT_NOTE = re.compile(r"\s*\(lot LOT[\s\-]?\d+\)", re.I)
+
+
+def _traced_question(question: str, spc_answer: str) -> str:
+    """Question for Diagnosis/Report after Quality/SPC: about the traced machine, not the lot.
+
+    The lot already did its job (it led to the machine); keeping it would pull every production log
+    of that lot into the context instead of the machine's own maintenance history."""
+    machine = parse_machine(spc_answer)
+    if not machine:
+        return f"{question}\nQuality engineering: {spc_answer}"
+    return f"Quality engineering traced this defect to {machine.upper()}. {LOT_NOTE.sub('', question)}"
+
+
 def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False):
     agent_graph = build_agent_graph()
+
+    def supervisor(s: RunState, config: RunnableConfig):
+        """Plant control room: picks the pipeline for a request (model first, keyword rules as fallback)."""
+        rt, ev = _rt(config), s["current"]
+        chain = rt["models"].get("supervisor") or rt["models"]["diagnosis"]
+        rt["logger"].set_context(turn=rt["memory"].now, agent="supervisor", event_id=ev["id"])
+        route, method, meta = None, "llm", {}
+        try:
+            out, meta = chain.invoke(SUPERVISOR_PROMPT.format_messages(text=ev["text"]),
+                                     config={"callbacks": [rt["logger"]]})
+            route = parse_route(_text(out.content))
+        except Exception:                        # no model answered: the rules still route the request
+            route = None
+        if route is None:
+            route, method = route_by_rules(ev["text"]), "rules"
+        turn = {"turn": s["turn"], "agent": "supervisor", "event_id": ev["id"], "route": route,
+                "gold_route": (ev.get("gold") or {}).get("task"), "route_method": method, "answer": route,
+                "delivered": [], "cited": [], "context_tokens": 0,
+                "provider": (meta or {}).get("provider"), "fallback_used": (meta or {}).get("fallback_used", False)}
+        return {"route": route, "last_spc": None, "turns": [turn]}
+
+    def after_supervisor(s: RunState):
+        return PIPELINE_AGENTS[s["route"]][0]
 
     def next_event(s: RunState, config: RunnableConfig):
         i = s.get("i", 0)
@@ -225,6 +393,12 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
             agent = name
             if name == "sensor" and ev.get("source_agent") not in (None, "user", "sensor"):
                 agent = ev["source_agent"]           # car plant: the zone's own agent
+            spc = s.get("last_spc") if s.get("route") == "quality" else None
+            if spc and name in ("diagnosis", "report"):  # the machine Quality/SPC traced the defect to
+                ev = {**ev, "text": _traced_question(ev["text"], spc["answer"])}
+            if spc and name == "diagnosis":
+                handoff = {"memory_id": spc["memory_id"], "text": spc["answer"], "turn": spc["turn"],
+                           "agent": "spc"}
             if name == "report":
                 if interrupt_before_report:
                     from langgraph.types import interrupt
@@ -245,17 +419,27 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
                     "compression_latency_s": out["context"].get("context_compression", {}).get("latency_s", 0.0),
                     "compression_warning": out["context"].get("context_compression", {}).get("warning"),
                     "citation_missing": out.get("citation_missing", False),
+                    "comm": rt.get("comm", "prompt"),
+                    "mcp_calls": out["context"].get("mcp_calls", 0),
+                    "legend_tokens": out["context"].get("context_compression", {}).get("legend_tokens", 0),
+                    "plain_context_tokens": out["context"].get("context_compression", {}).get("plain_tokens"),
+                    "coded_context_tokens": out["context"].get("context_compression", {}).get("coded_tokens"),
                     "provider": (out.get("call_meta") or {}).get("provider"),
                     "fallback_used": (out.get("call_meta") or {}).get("fallback_used", False)}
             update: dict = {"turns": [turn]}
             if name == "diagnosis":
                 update["last"] = {**turn}
+            if name == "spc":
+                update["last_spc"] = {**turn}
+            if name in TASK_AGENTS:
+                update["tasks"] = [_task_record(name, s["current"], out, s["turn"])]
             if name == "report":
+                q = s["current"]
                 update["answers"] = [{
-                    "event_id": ev["id"], "question": ev["text"], "gold": ev.get("gold"),
-                    "hops": ev.get("hops"), "report": out.get("report"),
+                    "event_id": q["id"], "question": q["text"], "gold": q.get("gold"),
+                    "task": s.get("route", "diagnosis"), "hops": q.get("hops"), "report": out.get("report"),
                     "report_memory_id": out["memory_id"], "diagnosis_memory_id": s["last"]["memory_id"],
-                    "diagnosis": s["last"]["answer"], "turn": s["turn"]}]
+                    "diagnosis": s["last"]["answer"], "spc": (spc or {}).get("answer"), "turn": s["turn"]}]
             return update
         return run
 
@@ -269,15 +453,20 @@ def build_orchestrator(checkpointer=None, interrupt_before_report: bool = False)
     g = StateGraph(RunState)
     g.add_node("next_event", next_event)
     g.add_node("replay_write", replay_write)
-    for name in ("sensor", "history", "diagnosis", "report"):
+    g.add_node("supervisor", supervisor)
+    for name in ("sensor", "history", "diagnosis", "report") + TASK_AGENTS:
         g.add_node(name, make_runner(name))
     g.add_node("maintenance", maintenance)
     g.add_edge(START, "next_event")
     g.add_conditional_edges("next_event", route_event,
                             {"replay_write": "replay_write", "sensor": "sensor", "history": "history",
-                             "diagnosis": "diagnosis", "end": END})
+                             "supervisor": "supervisor", "end": END})
+    g.add_conditional_edges("supervisor", after_supervisor,
+                            {"diagnosis": "diagnosis", "spc": "spc", "traceability": "traceability",
+                             "predictive": "predictive"})
+    g.add_edge("spc", "diagnosis")
     g.add_edge("diagnosis", "report")
-    for n in ("replay_write", "sensor", "history", "report"):
+    for n in ("replay_write", "sensor", "history", "report", "traceability", "predictive"):
         g.add_conditional_edges(n, maybe_maintain, {"maintenance": "maintenance", "next": "next_event"})
     g.add_edge("maintenance", "next_event")
     return g.compile(checkpointer=checkpointer)
@@ -299,32 +488,77 @@ def register_agents(memory, machines: list[str], zones: dict | None = None):
     for name in core:
         r = ROLES[name]
         memory.register_agent(name, r["role"], r["profile"] + (machines if name in ("sensor", "report") else []))
+    if zones:                                     # car plant: Quality/SPC, Traceability, Predictive
+        for name in TASK_AGENTS:
+            r = ROLES[name]
+            memory.register_agent(name, r["role"], r["profile"])
     for zid in zones or {}:                       # car plant: one monitoring agent per zone
         r = role_for(zid, zones)
         memory.register_agent(zid, r["role"], r["profile"])
 
 
-def _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id, token_budget):
+def _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id, token_budget, comm="prompt"):
     zones = scenario.get("zones") or {}
     register_agents(memory, scenario.get("machines", []), zones)
     app = build_orchestrator(checkpointer, cfg.get("demo", {}).get("interrupt_before_report", False))
-    config = {"configurable": {"thread_id": thread_id or scenario["scenario_id"], "memory": memory,
-                               "models": models, "logger": logger, "cfg": cfg, "mode": mode,
-                               "token_budget": token_budget, "zones": zones},
-              "recursion_limit": 6 * len(scenario["events"]) + 50}
-    init = {"events": scenario["events"], "i": 0, "turn": 0, "answers": [], "turns": [], "maintenance_log": []}
+    configurable = {"thread_id": thread_id or scenario["scenario_id"], "memory": memory,
+                    "models": models, "logger": logger, "cfg": cfg, "mode": mode,
+                    "token_budget": token_budget, "zones": zones}
+    if comm != "prompt":                          # communication-method experiments (comm/)
+        configurable.update(_comm_runtime(comm, memory, cfg, zones, token_budget))
+    config = {"configurable": configurable,
+              "recursion_limit": 8 * len(scenario["events"]) + 50}
+    init = {"events": scenario["events"], "i": 0, "turn": 0, "answers": [], "tasks": [], "turns": [],
+            "maintenance_log": []}
     return app, config, init
 
 
+def _comm_runtime(comm: str, memory, cfg, zones: dict, token_budget: int | None) -> dict:
+    if comm == "token":
+        from comm.token_protocol import TokenCodec
+        return {"comm": comm, "codec": TokenCodec(memory.count_tokens,
+                                                  cfg.keywords.get("vocabulary", "domain/vocabulary.yaml"), zones)}
+    if comm == "mcp":
+        from comm.mcp_bridge import MCPBridge
+        compressor = _make_compressor(memory, cfg)
+        return {"comm": comm, "mcp": MCPBridge(
+            memory, token_budget or cfg.retrieval.token_budget_default,
+            postprocess=lambda text, query: compressor(text, task=query)[0])}
+    raise ValueError(f"unknown communication method {comm!r}; choose prompt, mcp or token")
+
+
+def _close_comm(config: dict) -> dict:
+    bridge = config["configurable"].get("mcp")
+    if bridge is None:
+        return {}
+    bridge.close()
+    return dict(bridge.stats)
+
+
 def run_scenario(scenario: dict, memory, models: dict, logger, cfg, mode: str = "replay",
-                 checkpointer=None, thread_id: str | None = None, token_budget: int | None = None) -> dict:
-    """Runs one scenario through the orchestrator graph; returns the final RunState."""
-    app, config, init = _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id, token_budget)
-    return app.invoke(init, config)
+                 checkpointer=None, thread_id: str | None = None, token_budget: int | None = None,
+                 comm: str = "prompt") -> dict:
+    """Runs one scenario through the orchestrator graph; returns the final RunState.
+
+    `comm` picks how agents get memory: prompt (default), mcp or token (see comm/)."""
+    app, config, init = _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id,
+                                 token_budget, comm)
+    try:
+        final = app.invoke(init, config)
+    finally:
+        stats = _close_comm(config)
+    if stats:
+        final = {**final, "comm_stats": stats}
+    return final
 
 
 def stream_scenario(scenario: dict, memory, models: dict, logger, cfg, mode: str = "replay",
-                    checkpointer=None, thread_id: str | None = None, token_budget: int | None = None):
+                    checkpointer=None, thread_id: str | None = None, token_budget: int | None = None,
+                    comm: str = "prompt"):
     """Same as run_scenario but yields LangGraph `updates` events (for the live demo)."""
-    app, config, init = _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id, token_budget)
-    yield from app.stream(init, config, stream_mode="updates")
+    app, config, init = _prepare(scenario, memory, models, logger, cfg, mode, checkpointer, thread_id,
+                                 token_budget, comm)
+    try:
+        yield from app.stream(init, config, stream_mode="updates")
+    finally:
+        _close_comm(config)

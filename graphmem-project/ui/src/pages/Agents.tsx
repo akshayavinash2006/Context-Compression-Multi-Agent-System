@@ -1,15 +1,15 @@
 import { motion } from "framer-motion";
 import { Page, rise, stagger } from "../components/ui";
-import { ZONES } from "../layout";
+import { ZONES, roleOf } from "../layout";
 import { STATUS_COLOR, STATUS_LABEL } from "../status";
 import { useStore } from "../store";
 
-const ROLE_OF = (id: string) => (["history", "diagnosis", "report"].includes(id) ? id : "sensor");
+const ROLE_OF = roleOf;
 
 export function Agents() {
   const { agents, models, zonesInRun, set } = useStore();
   return (
-    <Page title="Agents" sub="One agent per zone. Production zones are Sensor agents; the rest support them.">
+    <Page title="Agents" sub="One agent per zone. Production zones are Sensor agents; the rest support them, coordinated by the Control Room (Supervisor).">
       <motion.div className="agent-grid" variants={stagger}>
         {ZONES.map((z) => {
           const a = agents[z.id];

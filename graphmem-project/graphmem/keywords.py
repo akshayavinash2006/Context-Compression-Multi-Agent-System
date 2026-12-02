@@ -57,9 +57,11 @@ class KeywordExtractor:
         prefixes = "|".join(sorted(self.vocab.get("machine_prefixes", []), key=len, reverse=True))
         self.machine_re = re.compile(rf"\b({prefixes})[\s\-]?(\d{{1,4}})\b(?![.:]\d)", re.I)
         self.term_kind: dict[str, str] = {}
-        for kind in ("components", "symptoms", "maintenance", "logistics"):
+        kind_names = {"components": "component", "symptoms": "symptom", "maintenance": "maintenance",
+                      "logistics": "logistics", "process": "process"}     # process: car plant steps
+        for kind, kind_name in kind_names.items():
             for t in self.vocab.get(kind, []):
-                self.term_kind.setdefault(t.lower(), kind.rstrip("s") if kind != "maintenance" and kind != "logistics" else kind)
+                self.term_kind.setdefault(t.lower(), kind_name)
         self.aliases = {k.lower(): v.lower() for k, v in (self.vocab.get("aliases") or {}).items()}
         self.related = {k.lower(): [x.lower() for x in v] for k, v in (self.vocab.get("related") or {}).items()}
         surfaces = list(self.term_kind) + list(self.aliases)

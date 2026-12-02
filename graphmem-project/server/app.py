@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from agents.callbacks import CallLogger
 from agents.graph import stream_scenario
 from agents.models import describe, enable_llm_cache, get_models
+from agents.task_parsers import task_correct
 from data.automotive import SUPPORT, generate_plant
 from data.simulator import validate
 from eval.run_experiment import make_backend
@@ -131,6 +132,7 @@ class Run:
         self.memory.listener = self.push
         self.logger.listener = self.push
         self.answers: list[dict] = []
+        self.tasks: list[dict] = []                  # Quality/SPC, Traceability, Predictive answers
         self.thread = threading.Thread(target=self.work, daemon=True)
 
     def push(self, kind: str, payload: dict):
@@ -155,6 +157,16 @@ class Run:
                         self.push("event", {"turn": val.get("turn"), "event": public_event(val["current"])})
                         if delay > 0:
                             time.sleep(delay)
+                    if node == "supervisor":         # which pipeline the control room picked
+                        for t in val.get("turns", []):
+                            self.push("route", {"turn": t["turn"], "event_id": t["event_id"], "route": t["route"],
+                                                "method": t["route_method"],
+                                                "correct": t["route"] == t.get("gold_route")})
+                    if node in ("spc", "traceability", "predictive"):
+                        for t in val.get("tasks", []):
+                            t = {**t, "correct": task_correct(t["agent"], t["parsed"], t.get("gold") or {})}
+                            self.tasks.append(t)
+                            self.push("task", t)
                     if node == "report":
                         for a in val.get("answers", []):
                             gold, rep = a.get("gold") or {}, a.get("report") or {}
@@ -168,6 +180,7 @@ class Run:
             n = len(self.answers)
             self.push("done", {"status": self.status, "answers": n,
                                "correct": sum(a["correct"] for a in self.answers),
+                               "tasks": len(self.tasks), "tasks_correct": sum(t["correct"] for t in self.tasks),
                                "stats": self.memory.stats()})
         except Exception as e:
             self.status = "error"

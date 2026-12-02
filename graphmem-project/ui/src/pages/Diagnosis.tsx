@@ -1,11 +1,11 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { Card, Empty, Gauge, Page, rise } from "../components/ui";
-import { useStore } from "../store";
+import { TASK_LABEL, useStore } from "../store";
 
 const label = (s: string) => s.replace(/_/g, " ");
 
 export function Diagnosis() {
-  const { question, answers, set } = useStore();
+  const { question, answers, tasks, set } = useStore();
   const correct = answers.filter((a) => a.correct).length;
   return (
     <Page title="Diagnosis" sub="Each question the plant asks, the answer the agents gave, and the facts behind it.">
@@ -47,6 +47,26 @@ export function Diagnosis() {
               </motion.article>
             ))}
           </AnimatePresence>
+        </motion.div>
+      )}
+
+      {tasks.length > 0 && (
+        <motion.div className="answers" layout>
+          {[...tasks].reverse().map((k) => (
+            <motion.article key={`${k.agent}-${k.event_id}`} layout variants={rise} initial="hidden" animate="show" className={`answer ${k.correct ? "ok" : "bad"}`} whileHover={{ y: -3 }} onClick={() => set({ openTrace: k.memory_id })}>
+              <div className="a-top">
+                <span className="verdict">{TASK_LABEL[k.agent]} · {k.correct ? "Correct" : "Incorrect"}</span>
+                <span className="muted">Open trace →</span>
+              </div>
+              <p className="a-q">{k.question}</p>
+              <p className="a-action">{k.answer}</p>
+              {!k.correct && (
+                <p className="a-exp">Expected {k.agent === "spc" ? k.gold.source_machine
+                  : k.agent === "traceability" ? (k.gold.lots ?? []).join(", ")
+                  : k.gold.will_breach ? `limit reached at about ${k.gold.eta}` : "limit not reached this shift"}</p>
+              )}
+            </motion.article>
+          ))}
         </motion.div>
       )}
     </Page>
