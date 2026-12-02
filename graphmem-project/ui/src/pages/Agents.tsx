@@ -2,7 +2,7 @@ import { motion } from "framer-motion";
 import { Page, rise, stagger } from "../components/ui";
 import { ZONES, roleOf } from "../layout";
 import { STATUS_COLOR, STATUS_LABEL } from "../status";
-import { useStore } from "../store";
+import { fmtDuration, useStore } from "../store";
 
 const ROLE_OF = roleOf;
 
@@ -29,6 +29,7 @@ export function Agents() {
                 <div><b>{a?.writes ?? 0}</b><span>writes</span></div>
                 <div><b>{a?.reads ?? 0}</b><span>reads</span></div>
                 <div><b>{(a?.inputTokens ?? 0).toLocaleString()}</b><span>tokens</span></div>
+                <div><b>{fmtDuration(Math.max(a?.turnLatencyS ?? 0, (a?.llmLatencyS ?? 0) + (a?.writeLatencyS ?? 0) + (a?.readLatencyS ?? 0)))}</b><span>latency</span></div>
               </div>
               <div className="ac-model">{inRun ? (model ?? "No model assigned yet") : "No machines in this scenario"}</div>
             </motion.article>

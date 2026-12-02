@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { zoneFor } from "../layout";
 import { go } from "../router";
 import { STATUS_COLOR, STATUS_LABEL } from "../status";
-import { decisionColor, useStore, type ContextFlow, type MemInfo } from "../store";
+import { decisionColor, fmtDuration, useStore, type ContextFlow, type MemInfo } from "../store";
 
 // Left to right: agents it heard from -> facts it was given -> the agent -> facts it committed -> agents those reached.
 const W = 1100;
@@ -113,9 +113,11 @@ export function AgentLens({ id }: { id: string }) {
           <span><b>{lastRead[id]?.memory_ids.length ?? 0}</b> facts in last read</span>
           <span><b>{g.srcAll}</b> sources</span>
           <span><b>{g.dstAll}</b> listeners</span>
+          {(agents[id]?.turnLatencyS ?? 0) > 0 && <span><b>{fmtDuration(agents[id]!.turnLatencyS)}</b> active time</span>}
         </div>
         <div className="lens-actions">
-          <button className="link-btn" onClick={() => go("graph")}>Open in memory graph →</button>
+          <button className="link-btn" onClick={() => go("latency")}>Latency view →</button>
+          <button className="link-btn" onClick={() => go("graph")}>Memory graph →</button>
           <button className="icon-btn" onClick={() => set({ selectedAgent: undefined })} aria-label="Close agent lens">×</button>
         </div>
       </header>
@@ -140,7 +142,8 @@ export function AgentLens({ id }: { id: string }) {
 
             {/* sources */}
             {g.src.map((f, i) => (
-              <AgentNode key={f.from} x={COL.src} y={ys.src[i]} agent={f.from} sub={`${f.count} fact${f.count > 1 ? "s" : ""}${f.via.includes("handoff") ? " · hand-off" : ""}`}
+              <AgentNode key={f.from} x={COL.src} y={ys.src[i]} agent={f.from}
+                sub={`${f.count}×${f.transferLatencyS > 0 ? ` · ${fmtDuration(f.transferLatencyS)}` : ""}${f.via.includes("handoff") ? " · hand-off" : ""}`}
                 dim={!!hover && hover !== `a:${f.from}`} onEnter={() => enter(`a:${f.from}`)} onLeave={leave} onClick={() => set({ selectedAgent: f.from })} />
             ))}
 
@@ -187,7 +190,8 @@ export function AgentLens({ id }: { id: string }) {
 
             {/* listeners */}
             {g.dst.map((f, i) => (
-              <AgentNode key={f.to} x={COL.dst} y={ys.dst[i]} agent={f.to} sub={`${f.count} × ${f.via.join(" / ")}`}
+              <AgentNode key={f.to} x={COL.dst} y={ys.dst[i]} agent={f.to}
+                sub={`${f.count}× ${f.via.join("/")}${f.transferLatencyS > 0 ? ` · ${fmtDuration(f.transferLatencyS)}` : ""}`}
                 dim={!!hover && hover !== `a:${f.to}`} onEnter={() => enter(`a:${f.to}`)} onLeave={leave} onClick={() => set({ selectedAgent: f.to })} />
             ))}
           </svg>

@@ -13,6 +13,7 @@ class ReadResult:
     scores: dict[str, float] = field(default_factory=dict)
     seeds_used: dict[str, float] = field(default_factory=dict)
     fallback: str | None = None          # None | "vector" | "empty"
+    latency_s: float = 0.0
 
     def to_dict(self) -> dict:
         return asdict(self)

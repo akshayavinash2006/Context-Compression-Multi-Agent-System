@@ -6,7 +6,7 @@ import { ZONES } from "../layout";
 import { go } from "../router";
 import { Factory } from "../scene/Factory";
 import { STATUS_COLOR, STATUS_LABEL } from "../status";
-import { useStore } from "../store";
+import { fmtDuration, useStore } from "../store";
 
 const LEGEND = [["#2ee6d0", "Writing"], ["#fbbf24", "Reading"], ["#a78bfa", "Calling LLM"], ["#4ade80", "Merged"], ["#f87171", "Replaced"]];
 
@@ -36,8 +36,9 @@ function SceneOverlay() {
 }
 
 function Rail() {
-  const { tokens, graphCum, fullCum, condition, agents, counts, feed, selectedAgent, set } = useStore();
+  const { tokens, graphCum, fullCum, condition, agents, counts, feed, selectedAgent, pipelineLatencyS, llmTotalS, set } = useStore();
   const saved = fullCum > 0 ? Math.round((1 - graphCum / fullCum) * 100) : 0;
+  const pipeS = Math.max(pipelineLatencyS, llmTotalS);
   return (
     <aside className="rail">
       <AnimatePresence mode="wait">
@@ -46,11 +47,15 @@ function Rail() {
         ) : (
           <motion.div key="rail" className="rail-stack" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
             <section className="card glass hero-kpi">
-              <span className="eyebrow">Tokens sent to models</span>
+              <span className="eyebrow">Tokens & pipeline latency</span>
               <div className="kpi"><b><Counter value={graphCum} /></b>{fullCum > 0 && condition !== "full" && <em className="delta up">−{saved}%</em>}</div>
               <p className="muted">{fullCum > 0 && condition !== "full" ? <>vs <Counter value={fullCum} /> with full history</> : "Starts counting with the first model call"}</p>
+              {pipeS > 0 && <p className="muted">Pipeline latency: <b style={{ color: "var(--accent)" }}>{fmtDuration(pipeS)}</b></p>}
               <Spark values={tokens.map((t) => t.graph)} />
-              <button className="link-btn" onClick={() => go("analytics")}>Open analytics →</button>
+              <div className="rail-links">
+                <button className="link-btn" onClick={() => go("analytics")}>Analytics →</button>
+                <button className="link-btn" onClick={() => go("latency")}>Latency →</button>
+              </div>
             </section>
 
             <section className="card glass">

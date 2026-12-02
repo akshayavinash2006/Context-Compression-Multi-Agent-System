@@ -5,6 +5,7 @@ START -> store_original -> compress -> extract_keywords -> score_candidates
 """
 from __future__ import annotations
 
+import time
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -20,6 +21,8 @@ class WriteState(TypedDict, total=False):
     derived_from: list[str]
     event_id: str
     kind: str
+    t0: float
+    latency_s: float
     cold_id: int
     compressed: str
     comp_meta: dict
@@ -34,7 +37,8 @@ class WriteState(TypedDict, total=False):
 
 def build_write_graph(mem):
     def store_original(s: WriteState):
-        return {"cold_id": mem.cold.add(s["agent"], mem.clock.now, s["text"], s.get("event_id"))}
+        return {"t0": time.perf_counter(),
+                "cold_id": mem.cold.add(s["agent"], mem.clock.now, s["text"], s.get("event_id"))}
 
     def compress(s: WriteState):                                   # W1
         comp, meta = mem.compressor(s["text"])
@@ -91,23 +95,26 @@ def build_write_graph(mem):
         notified = []
         if s["decision"] != "merge" or s.get("recipients"):
             notified = notify.push(mem, mid, agent, s.get("recipients"))
+        lat = round(time.perf_counter() - s.get("t0", time.perf_counter()), 6)
+        d = store.g.nodes[mid]
+        d["write_latency_s"] = round(d.get("write_latency_s", 0.0) + lat, 6)
+        d["last_write_latency_s"] = lat
         mem.decisions.append({
             "turn": mem.clock.now, "agent": agent, "event_id": s.get("event_id"),
             "decision": s["decision"], "memory_id": mid, "target": (s.get("best") or {}).get("id"),
             "superseded": s.get("superseded"), "notified": notified,
-            "compressed": s["comp_meta"].get("compressed", False),
+            "compressed": s["comp_meta"].get("compressed", False), "latency_s": lat,
         })
-        d = store.g.nodes[mid]
         mem.emit("write", {
             "turn": mem.clock.now, "agent": agent, "event_id": s.get("event_id"), "decision": s["decision"],
             "memory_id": mid, "target": (s.get("best") or {}).get("id"), "superseded": s.get("superseded"),
             "notified": notified, "text": d["text"], "original": s["text"], "kind": d["kind"],
             "tokens": d["tokens"], "orig_tokens": s["comp_meta"].get("orig_tokens"),
             "keywords": mem.keywords_text(mid), "derived_from": store.out(mid, "derived_from"),
-            "n_writers": d["n_writers"], "stats": mem.store.stats(),
+            "n_writers": d["n_writers"], "stats": mem.store.stats(), "latency_s": lat,
             "orig_tokens_total": mem.counters["orig_tokens_written"],
         })
-        return {"notified": notified}
+        return {"notified": notified, "latency_s": lat}
 
     g = StateGraph(WriteState)
     g.add_node("store_original", store_original)

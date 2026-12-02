@@ -3,7 +3,7 @@ import { AnimatePresence, motion } from "framer-motion";
 import { generateScenarios, getJSON, startRun, stopRun } from "../api";
 import { Counter, Page, rise, stagger } from "../components/ui";
 import { go } from "../router";
-import { useStore } from "../store";
+import { fmtDuration, useStore } from "../store";
 
 interface Choice { id: string; title: string; tag?: string; text: string; needs?: string }
 
@@ -95,7 +95,7 @@ function Slider({ value, onChange, disabled, events }: { value: number; onChange
 const fmt = (ms: number) => { const s = Math.max(0, Math.floor(ms / 1000)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
 
 function Progress() {
-  const { wsStatus, starting, turn, totalEvents, startedAt, finishedAt, graphCum, counts, answers, question, error } = useStore();
+  const { wsStatus, starting, turn, totalEvents, startedAt, finishedAt, graphCum, answers, question, error, pipelineLatencyS, llmTotalS } = useStore();
   const [tick, setTick] = useState(0);
   const live = starting || wsStatus === "running";
   useEffect(() => {
@@ -107,6 +107,7 @@ function Progress() {
   const finished = !starting && ["done", "stopped", "error"].includes(wsStatus);
   const pct = totalEvents ? Math.round((turn / totalEvents) * 100) : 0;
   const elapsed = startedAt ? (finishedAt ?? performance.now()) - startedAt : 0;
+  const pipeS = Math.max(pipelineLatencyS, llmTotalS);
   const correct = answers.filter((a) => a.correct).length;
   const steps = [
     { id: "connect", label: "Connected to server", state: wsStatus === "disconnected" ? "wait" : "done" },
@@ -132,10 +133,10 @@ function Progress() {
               <div className="bigbar" role="progressbar" aria-valuenow={pct} aria-valuemin={0} aria-valuemax={100}>
                 <motion.span animate={{ width: `${pct}%` }} transition={{ ease: "easeOut", duration: 0.4 }} className={wsStatus === "running" ? "live" : ""} />
               </div>
-              <div className="bigbar-meta"><b><Counter value={turn} /> / {totalEvents} events</b><span>{pct}% · {fmt(elapsed)}</span></div>
+              <div className="bigbar-meta"><b><Counter value={turn} /> / {totalEvents} events</b><span>{pct}% · {fmt(elapsed)}{pipeS > 0 ? ` · pipeline ${fmtDuration(pipeS)}` : ""}</span></div>
               <div className="run-stats">
                 <div><b><Counter value={graphCum} /></b><span>tokens sent</span></div>
-                <div><b><Counter value={counts.active} /></b><span>memories</span></div>
+                <div><b>{pipeS > 0 ? fmtDuration(pipeS) : "–"}</b><span>pipeline latency</span></div>
                 <div><b>{answers.length ? `${correct}/${answers.length}` : "–"}</b><span>correct answers</span></div>
               </div>
             </>
@@ -151,6 +152,7 @@ function Progress() {
           {finished && (
             <div className="after">
               <button className="btn primary" onClick={() => go("overview")}>Watch the plant</button>
+              <button className="btn" onClick={() => go("latency")}>Pipeline latency</button>
               <button className="btn" onClick={() => go("analytics")}>Memory analytics</button>
               <button className="btn" onClick={() => go("diagnosis")}>Answers</button>
             </div>

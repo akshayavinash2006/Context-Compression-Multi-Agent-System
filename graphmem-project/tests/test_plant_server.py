@@ -99,6 +99,35 @@ def test_server_streams_a_run(tmp_path, monkeypatch, plant):
             if m["type"] in ("done", "error"):
                 break
     assert m["type"] == "done" and seen["answer"] >= 1 and seen["write"] > 0
+    assert seen["pipeline_step"] > 0 and m.get("pipeline_latency_s", 0) >= 0
+    assert c.get(f"/api/runs/{rid}").json()["pipeline_latency_s"] >= 0
     assert c.get(f"/api/runs/{rid}/memory/M1").json()["id"] == "M1"
     assert c.get(f"/api/runs/{rid}/trace/M1").json()["id"] == "M1"
     assert c.get(f"/api/runs/{rid}/graph").json()["nodes"]
+
+
+def test_latency_report_and_benchmark_endpoint(cfg, tmp_path):
+    import json
+    from fastapi.testclient import TestClient
+    from data.simulator import worked_example
+    from eval.latency import make_latency_plots_and_report
+    from eval.run_experiment import run_one
+    import server.app as srv
+
+    sc = worked_example()
+    for cond in ("full", "graph"):
+        run_one(cond, sc, 42, cfg, "mock", "replay", tmp_path)
+    (tmp_path / "scenarios.json").write_text(json.dumps({sc["scenario_id"]: sc}), encoding="utf-8")
+    data = make_latency_plots_and_report(tmp_path)
+    assert len(data["pipeline"]) == 2
+    assert len(data["communications"]) > 0
+    assert (tmp_path / "results.md").exists()
+    assert (tmp_path / "plots" / "latency.png").exists()
+    assert (tmp_path / "plots" / "agent_comm_latency.png").exists()
+    md = (tmp_path / "results.md").read_text(encoding="utf-8")
+    assert "Whole-pipeline latency" in md and "Individual inter-agent communication latencies" in md
+
+    c = TestClient(srv.app)
+    res = c.get("/api/benchmarks/latest")
+    assert res.status_code == 200
+    assert "pipeline" in res.json() and "communications" in res.json()

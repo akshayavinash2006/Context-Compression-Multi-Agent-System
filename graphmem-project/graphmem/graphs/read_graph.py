@@ -5,6 +5,7 @@ START -> match_keywords --(seeds)----> rank ------------> fill_budget -> record_
 """
 from __future__ import annotations
 
+import time
 from typing import TypedDict
 
 from langgraph.graph import END, START, StateGraph
@@ -17,6 +18,8 @@ class ReadState(TypedDict, total=False):
     query: str
     budget: int
     record: bool
+    t0: float
+    latency_s: float
     seeds: dict
     query_keywords: list[str]
     ranked: list
@@ -29,8 +32,9 @@ class ReadState(TypedDict, total=False):
 
 def build_read_graph(mem):
     def match_keywords(s: ReadState):                              # R1
+        t0 = time.perf_counter()
         seeds, qk = retrieve.match_query(mem, s["agent"], s["query"])
-        return {"seeds": seeds, "query_keywords": qk}
+        return {"t0": t0, "seeds": seeds, "query_keywords": qk}
 
     def route(s: ReadState):
         return "rank" if s["seeds"] else "vector_fallback"
@@ -50,6 +54,7 @@ def build_read_graph(mem):
                 "fallback": s.get("fallback") if ids else (s.get("fallback") or "empty")}
 
     def record_read(s: ReadState):                                 # R4 (delivery part)
+        lat = round(time.perf_counter() - s.get("t0", time.perf_counter()), 6)
         if s.get("record", True):
             mem._record_delivery(s["agent"], s["memory_ids"])
             top = sorted(s["seeds"].items(), key=lambda kv: -kv[1])[:6]
@@ -57,10 +62,11 @@ def build_read_graph(mem):
                 "turn": mem.clock.now, "agent": s["agent"], "query": s["query"], "memory_ids": s["memory_ids"],
                 "tokens_used": s["tokens_used"], "budget": s["budget"], "fallback": s.get("fallback"),
                 "scores": s["scores"], "seeds": [{"id": k, "weight": round(v, 3)} for k, v in top],
+                "latency_s": lat,
                 # what a full-history backend would have sent instead (all messages written so far)
                 "full_history_tokens": mem.counters["orig_tokens_written"],
             })
-        return {}
+        return {"latency_s": lat}
 
     g = StateGraph(ReadState)
     g.add_node("match_keywords", match_keywords)

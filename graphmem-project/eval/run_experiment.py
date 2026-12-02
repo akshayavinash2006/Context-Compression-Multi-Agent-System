@@ -127,8 +127,10 @@ def run_one(cond: str, scenario: dict, seed: int, cfg_base, preset: str, mode: s
     with open(out / "decisions.jsonl", "a", encoding="utf-8") as f:
         for d in getattr(backend, "decisions", []):
             f.write(json.dumps({**key, **d}, default=str) + "\n")
-    with open(out / "turns.jsonl", "a", encoding="utf-8") as f:
+    with open(out / "turns.jsonl", "a", encoding="utf-8") as f, \
+            open(out / "pipeline_steps.jsonl", "a", encoding="utf-8") as pf:
         for t in final["turns"]:
+            pf.write(json.dumps({**key, **t}, default=str) + "\n")
             if not t.get("replay"):
                 f.write(json.dumps({**key, **t}, default=str) + "\n")
     with open(out / "runs.jsonl", "a", encoding="utf-8") as f:
@@ -163,7 +165,7 @@ def main(argv=None):
     mode = args.mode or cfg.experiment.mode
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
-    for f in ("calls", "answers", "tasks", "traces", "memory_stats", "decisions", "turns", "runs", "failures"):
+    for f in ("calls", "answers", "tasks", "traces", "memory_stats", "decisions", "turns", "pipeline_steps", "runs", "failures"):
         (out / f"{f}.jsonl").unlink(missing_ok=True)
     cached = enable_llm_cache(cfg, preset)
     print(f"preset={preset} mode={mode} llm_cache={cached}")

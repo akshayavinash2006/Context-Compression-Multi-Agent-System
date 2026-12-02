@@ -1,7 +1,7 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { ZONE_BY_ID, roleOf, zoneFor } from "../layout";
 import { STATUS_COLOR, STATUS_LABEL } from "../status";
-import { decisionColor, useStore } from "../store";
+import { decisionColor, fmtDuration, useStore } from "../store";
 import { readable } from "../report";
 import { ReportCard } from "./ReportCard";
 
@@ -14,6 +14,7 @@ export function AgentSheet({ id, onClose }: { id: string; onClose?: () => void }
   const a = agents[id];
   const model = models[ROLE_OF(id)];
   const status = a?.status ?? "idle";
+  const agLat = Math.max(a?.turnLatencyS ?? 0, (a?.llmLatencyS ?? 0) + (a?.writeLatencyS ?? 0) + (a?.readLatencyS ?? 0) + (a?.compressLatencyS ?? 0));
   return (
     <motion.div className="sheet" style={{ ["--accent" as string]: z.color }} initial={{ opacity: 0, x: 24 }} animate={{ opacity: 1, x: 0 }} exit={{ opacity: 0, x: 24 }} transition={{ type: "spring", stiffness: 300, damping: 30 }}>
       <div className="sheet-head">
@@ -29,12 +30,15 @@ export function AgentSheet({ id, onClose }: { id: string; onClose?: () => void }
         <div><b>{a?.writes ?? 0}</b><span>writes</span></div>
         <div><b>{a?.reads ?? 0}</b><span>reads</span></div>
         <div><b>{a?.calls ?? 0}</b><span>LLM calls</span></div>
-        <div><b>{(a?.inputTokens ?? 0).toLocaleString()}</b><span>input tokens</span></div>
+        <div><b>{fmtDuration(agLat)}</b><span>latency</span></div>
       </div>
-      <dl className="dl"><dt>Model</dt><dd>{model?.primary ?? "Not used in this run"}</dd></dl>
+      <dl className="dl">
+        <dt>Model</dt><dd>{model?.primary ?? "Not used in this run"}</dd>
+        <dt>Input tokens</dt><dd>{(a?.inputTokens ?? 0).toLocaleString()}</dd>
+      </dl>
       {id === "report" && (
         <div className="block">
-          <div className="label">Reports written · {answers.length}</div>
+          <div className="label">Reports written Â· {answers.length}</div>
           {answers.length === 0 ? <p className="muted small">No report yet. One is written after each diagnosis question.</p> : (
             <div className="rlist">
               {[...answers].reverse().map((a) => (
