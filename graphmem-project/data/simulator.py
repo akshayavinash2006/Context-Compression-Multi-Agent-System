@@ -11,7 +11,9 @@ import random
 import re
 from pathlib import Path
 
-from graphmem.models import ACTIONS
+from data.plant_faults import (PLANT_CAUSES, PLANT_DISTRACTORS, PLANT_FILLERS, PLANT_QUESTIONS, PLANT_SPECS,
+                               plant_values, prefix)
+from graphmem.models import ACTIONS, causes_for
 
 MACHINE_POOL = [f"cnc-{i}" for i in range(1, 10)] + [f"vmc-{i}" for i in range(10, 15)] + \
                [f"lathe-{i}" for i in range(2, 6)]
@@ -139,30 +141,53 @@ def values(rng: random.Random) -> dict:
     }
 
 
+MACHINE_ID_BEFORE = re.compile(r"\b(cnc|vmc|hmc|lathe|press|mill|grinder|robot|edm|prs|rob|pnt|asm|agv|qc)"
+                               r"[\s\-]?$", re.I)
+
+
 def alter_number(text: str, rng: random.Random) -> str:
-    """Wrong version of a fact: first plain number replaced (for correction events)."""
-    m = re.search(r"(?<![\d.:])(\d+)(?![\d.:])", text)
-    if not m:
-        return text
+    """Wrong version of a fact: first plain number replaced (for correction events).
+
+    Numbers that belong to a machine ID ("ROB-11", "CNC 3", "PNT4") are skipped: changing them would
+    make the wrong record about another machine, so the correction could never replace it."""
+    m = next((m for m in re.finditer(r"(?<![\d.:])(\d+)(?![\d.:])", text)
+              if not MACHINE_ID_BEFORE.search(text[:m.start()])), None)
+    if not m:                                        # only decimals, e.g. "8.8 kA": shift the first one
+        d = re.search(r"(?<![\d:])(\d+)\.(\d)(?![\d:])", text)
+        if not d:
+            return text
+        v = float(d.group(0)) + rng.choice([-1, 1]) * rng.uniform(0.6, 1.5)
+        return text[:d.start()] + f"{max(v, 0.1):.1f}" + text[d.end():]
     n = int(m.group(1))
     wrong = max(1, n - rng.randint(3, 8)) if n > 8 else n + rng.randint(3, 8)
     return text[:m.start()] + str(wrong) + text[m.end():]
 
 
 def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = False,
-             pool: list[str] | None = None, n_machines: tuple[int, int] = (4, 8)) -> dict:
+             pool: list[str] | None = None, n_machines: tuple[int, int] = (4, 8),
+             plant: bool = False) -> dict:
+    """plant=True: car plant, each machine only gets faults from its own type (data/plant_faults.py)."""
     rng = random.Random(seed * 1000 + idx)
+    vals = (lambda r: {**values(r), **plant_values(r)}) if plant else values
+    cause_lib = {**CAUSES, **PLANT_CAUSES} if plant else CAUSES
+    specs = SPECS + PLANT_SPECS if plant else SPECS
     pool = pool or MACHINE_POOL
     k = rng.randint(min(n_machines[0], len(pool)), min(n_machines[1], len(pool)))
     machines = rng.sample(pool, k)
     n_q = rng.randint(3, min(6, k))
     with_none = rng.random() < 0.3
     n_faults = n_q - (1 if with_none else 0)
-    causes = rng.sample(list(CAUSES), n_faults)
     faulty = machines[:n_faults]
+    if plant:
+        causes = []
+        for m in faulty:
+            options = [c for c in causes_for(m) if c not in causes] or causes_for(m)
+            causes.append(rng.choice(options))
+    else:
+        causes = rng.sample(list(CAUSES), n_faults)
     healthy = machines[n_faults:]
     total = rng.randint(40, 80)
-    base_vals = values(rng)
+    base_vals = vals(rng)
 
     slots: dict[int, dict] = {}
     q_positions = sorted(rng.sample(range(int(total * 0.45), total), n_q))
@@ -176,10 +201,10 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
         free.remove(p)
         return p
 
-    for i, (text, needed) in enumerate(SPECS):                       # specs first
+    for i, (text, needed) in enumerate(specs):                       # specs first
         slots[i] = {"type": "spec", "source_agent": "history", "text": text.format(**base_vals),
                     "entities": [], "needed_by": needed}
-    for p in range(len(SPECS)):
+    for p in range(len(specs)):
         if p in free:
             free.remove(p)
 
@@ -194,7 +219,7 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
 
     injected_error = None
     for pos, machine, cause in questions:
-        v = {**base_vals, **values(rng)}
+        v = {**base_vals, **vals(rng)}
         M = surface(machine, rng)
         supporting = []
         if cause == "none":
@@ -202,12 +227,12 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
             gold = {"machine": machine, "root_cause": "none", "action": ACTIONS["none"], "supporting_events": []}
             slots[pos] = {"type": "question", "source_agent": "user", "text": q_text, "gold": gold, "hops": 0}
             continue
-        spec = CAUSES[cause]
+        spec = cause_lib[cause]
         sym = spec["symptom"]
         s_text = rng.choice(spec["sensor"]).format(M=M, **v)
         h_text = rng.choice(spec["history"]).format(M=surface(machine, rng), **v)
-        p_s = take(len(SPECS), pos)
-        p_h = take(len(SPECS), pos)
+        p_s = take(len(specs), pos)
+        p_h = take(len(specs), pos)
         if p_s is None or p_h is None:
             continue
         slots[p_s] = {"type": "sensor_reading", "source_agent": "sensor", "text": s_text,
@@ -218,7 +243,7 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
                       "entities": [machine], "needed_by": ["diagnosis"], "role": "history"}
         supporting = [p_s, p_h]
         if rng.random() < 0.35:                                      # 3-hop: extra confirming fact
-            p_x = take(len(SPECS), pos)
+            p_x = take(len(specs), pos)
             if p_x is not None:
                 slots[p_x] = {"type": "operator_note", "source_agent": "sensor",
                               "text": rng.choice(spec["extra"]).format(M=surface(machine, rng), **v),
@@ -228,10 +253,11 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
             p_d = take(p_s + 1, pos)
             if p_d is not None:
                 slots[p_d] = {"type": "operator_note", "source_agent": "sensor",
-                              "text": DUPLICATE[sym].format(M=surface(machine, rng), **v),
+                              "text": spec.get("duplicate", DUPLICATE.get(sym, "")).format(
+                                  M=surface(machine, rng), **v),
                               "entities": [machine, sym], "needed_by": ["diagnosis"], "dup_of_pos": p_s}
         if rng.random() < 0.35:                                      # correction of the history fact
-            p_w = take(len(SPECS), p_h)
+            p_w = take(len(specs), p_h)
             if p_w is not None and p_w < p_h:
                 slots[p_w] = {"type": "maintenance", "source_agent": "history", "text": alter_number(h_text, rng),
                               "entities": [machine], "needed_by": [], "role": "wrong"}
@@ -240,13 +266,14 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
             elif p_w is not None:
                 free.append(p_w)
         if injected and injected_error is None:                      # debugging study
-            wrong_cause = rng.choice([c for c in CAUSES if c != cause and CAUSES[c]["symptom"] == sym]
-                                     or [c for c in CAUSES if c != cause])
-            slots[p_h]["text"] = rng.choice(CAUSES[wrong_cause]["history"]).format(M=surface(machine, rng), **v)
+            lib = causes_for(machine) if plant else list(CAUSES)     # plant: a wrong fault of the same type
+            wrong_cause = rng.choice([c for c in lib if c != cause and cause_lib[c]["symptom"] == sym]
+                                     or [c for c in lib if c != cause] or [c for c in CAUSES if c != cause])
+            slots[p_h]["text"] = rng.choice(cause_lib[wrong_cause]["history"]).format(M=surface(machine, rng), **v)
             slots[p_h].pop("corrects_pos", None)
             injected_error = {"pos": p_h, "description": f"history fact replaced by a fact pointing to {wrong_cause}",
                               "wrong_cause": wrong_cause}
-        q_text = rng.choice(QUESTIONS[sym]).format(M=surface(machine, rng))
+        q_text = rng.choice({**QUESTIONS, **PLANT_QUESTIONS}[sym]).format(M=surface(machine, rng))
         slots[pos] = {"type": "question", "source_agent": "user", "text": q_text,
                       "gold": {"machine": machine, "root_cause": cause, "action": ACTIONS[cause],
                                "supporting_pos": supporting},
@@ -255,8 +282,15 @@ def generate(idx: int, seed: int = 42, split: str = "test", injected: bool = Fal
     # distractors (other machines with overlapping words) and fillers
     others = healthy or machines
     for p in sorted(free):
-        v = {**base_vals, **values(rng)}
-        if rng.random() < 0.45:
+        v = {**base_vals, **vals(rng)}
+        if plant:                                                    # machine first, then its own templates
+            if rng.random() < 0.45:
+                m = rng.choice(others)
+                typ, src, tmpl = rng.choice(PLANT_DISTRACTORS.get(prefix(m), DISTRACTORS))
+            else:
+                m = rng.choice(machines)
+                typ, src, tmpl = rng.choice(PLANT_FILLERS.get(prefix(m), FILLERS) + PLANT_FILLERS["*"])
+        elif rng.random() < 0.45:
             typ, src, tmpl = rng.choice(DISTRACTORS)
             m = rng.choice(others)
         else:
@@ -331,10 +365,14 @@ def validate(s: dict) -> None:
     ids = set()
     for e in s["events"]:
         assert {"id", "turn", "type", "source_agent", "text"} <= set(e), e
-        assert e["type"] in {"spec", "sensor_reading", "maintenance", "operator_note", "question"}
+        assert e["type"] in {"spec", "sensor_reading", "maintenance", "operator_note", "question",
+                             "production_log", "quality_check", "trend_reading"}       # last three: car plant
         ids.add(e["id"])
         if e["type"] == "question":
-            assert e["gold"]["root_cause"] in ACTIONS
+            task = e["gold"].get("task", "diagnosis")
+            assert task in {"diagnosis", "quality", "traceability", "predictive"}, task
+            if task in ("diagnosis", "quality"):
+                assert e["gold"]["root_cause"] in ACTIONS
             assert set(e["gold"]["supporting_events"]) <= ids, "supporting events must come before the question"
         else:
             for ref in ("duplicate_of", "corrects"):

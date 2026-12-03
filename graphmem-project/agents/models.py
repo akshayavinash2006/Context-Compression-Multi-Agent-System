@@ -18,7 +18,8 @@ from graphmem.config import resolve_path
 
 log = logging.getLogger(__name__)
 
-ROLES = ["sensor", "history", "diagnosis", "report", "summariser"]
+ROLES = ["sensor", "history", "diagnosis", "report", "summariser",
+         "supervisor", "spc", "traceability", "predictive"]      # last four: car plant agents
 KEY_ENV = {"groq": "GROQ_API_KEY", "google_genai": "GOOGLE_API_KEY", "openrouter": "OPENROUTER_API_KEY"}
 PACKAGE = {"ollama": "langchain_ollama", "groq": "langchain_groq", "google_genai": "langchain_google_genai",
            "openrouter": "langchain_openai"}

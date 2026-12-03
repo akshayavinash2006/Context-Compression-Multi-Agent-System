@@ -7,10 +7,9 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
-from graphmem.models import normalize_machine
+from graphmem.models import ROOT_CAUSES, normalize_machine
 
-RootCause = Literal["bearing_wear", "misalignment", "imbalance", "coolant_failure", "overload",
-                    "lubrication_failure", "sensor_fault", "belt_wear", "none"]
+RootCause = Literal[tuple(ROOT_CAUSES)]          # CNC + car-plant faults + "none" (graphmem/models.py)
 
 
 class ReportSchema(BaseModel):

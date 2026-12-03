@@ -1,7 +1,8 @@
 import { motion } from "framer-motion";
 import { Card, Donut, Empty, Gauge, Page, Stat, stagger } from "../components/ui";
 import { ZONE_BY_ID } from "../layout";
-import { useStore, type TokenPoint } from "../store";
+import { go } from "../router";
+import { fmtDuration, useStore, type TokenPoint } from "../store";
 
 function Chart({ points }: { points: TokenPoint[] }) {
   const W = 720, H = 260, PX = 8, PT = 14, PB = 22;
@@ -34,12 +35,13 @@ function Chart({ points }: { points: TokenPoint[] }) {
 }
 
 export function Analytics() {
-  const { tokens, graphCum, fullCum, counts, condition, answers, agents } = useStore();
+  const { tokens, graphCum, fullCum, counts, condition, answers, agents, pipelineLatencyS, llmTotalS, contextFlows } = useStore();
   const saved = fullCum > 0 ? Math.round((1 - graphCum / fullCum) * 100) : 0;
   const correct = answers.filter((a) => a.correct).length;
   const ratio = counts.storedTokens > 0 && condition === "graph" ? counts.origTokens / Math.max(1, counts.storedTokens) : 0;
   const perAgent = Object.entries(agents).filter(([, a]) => a.inputTokens > 0).sort((a, b) => b[1].inputTokens - a[1].inputTokens);
   const maxTok = Math.max(1, ...perAgent.map(([, a]) => a.inputTokens));
+  const totalPipeS = Math.max(pipelineLatencyS, llmTotalS);
   const decisions = [
     { label: "Created", value: counts.create, color: "#38bdf8" },
     { label: "Merged", value: counts.merge, color: "#4ade80" },
@@ -49,12 +51,13 @@ export function Analytics() {
   const writes = decisions.reduce((a, d) => a + d.value, 0);
 
   return (
-    <Page title="Memory Analytics" sub="How much the shared memory saves, and how healthy it stays.">
+    <Page title="Memory Analytics" sub="How much the shared memory saves, and how healthy it stays."
+      actions={<button className="btn" onClick={() => go("latency")}>Pipeline & inter-agent latency →</button>}>
       <motion.div className="stat-row" variants={stagger}>
         <Stat label="Tokens sent" value={graphCum} />
         <Stat label="Saved vs full history" value={saved} suffix="%" tone="var(--ok)" note={fullCum ? `est. ${fullCum.toLocaleString()} without memory` : undefined} />
-        <Stat label="Active memories" value={counts.active} />
-        <Stat label="Compression" value={ratio ? ratio : "–"} decimals={2} suffix={ratio ? "×" : ""} />
+        <Stat label="Whole-pipeline latency" value={fmtDuration(totalPipeS)} tone="var(--accent)" note={contextFlows.length ? `${contextFlows.length} inter-agent links` : "Excludes pacing delay"} />
+        <Stat label="Compression" value={ratio ? ratio : "–"} decimals={2} suffix={ratio ? "×" : ""} note={`${counts.active} active memories`} />
       </motion.div>
 
       <div className="grid-main">

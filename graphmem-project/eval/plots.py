@@ -70,3 +70,6 @@ def make_plots(out: str | Path):
             fig.tight_layout()
             fig.savefig(plots / "storage.png", dpi=130)
             plt.close(fig)
+
+    from eval.latency import make_latency_plots_and_report
+    make_latency_plots_and_report(out)

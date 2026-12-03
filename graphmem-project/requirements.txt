@@ -26,3 +26,4 @@ tqdm
 fastapi
 uvicorn[standard]
 httpx
+mcp>=2.3                  # MCP server/client for the communication-method comparison (comm/)

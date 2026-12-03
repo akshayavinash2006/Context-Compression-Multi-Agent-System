@@ -29,6 +29,7 @@ from fastapi.staticfiles import StaticFiles
 from agents.callbacks import CallLogger
 from agents.graph import stream_scenario
 from agents.models import describe, enable_llm_cache, get_models
+from agents.task_parsers import task_correct
 from data.automotive import SUPPORT, generate_plant
 from data.simulator import validate
 from eval.run_experiment import make_backend
@@ -119,6 +120,9 @@ class Run:
         self.opts = opts
         self.loop, self.queue = loop, queue
         self.stop = threading.Event()
+        self.paused = threading.Event()              # set = hold before processing the next event
+        self.step_budget = 0                         # events allowed through while paused
+        self.step_lock = threading.Lock()
         self.status = "starting"
         cfg = CFG.copy()
         self.cfg = cfg
@@ -131,43 +135,103 @@ class Run:
         self.memory.listener = self.push
         self.logger.listener = self.push
         self.answers: list[dict] = []
+        self.tasks: list[dict] = []                  # Quality/SPC, Traceability, Predictive answers
+        self.pipeline_latency_s: float = 0.0
         self.thread = threading.Thread(target=self.work, daemon=True)
 
     def push(self, kind: str, payload: dict):
         msg = {"type": kind, "run_id": self.id, "t": round(time.time(), 3), **payload}
         self.loop.call_soon_threadsafe(self.queue.put_nowait, msg)
 
+    def set_paused(self, paused: bool):
+        (self.paused.set if paused else self.paused.clear)()
+        self.push("playback", {"paused": paused})
+
+    def step(self):
+        with self.step_lock:
+            self.step_budget += 1
+
+    def _hold(self):
+        """Wait here while paused; a step lets exactly one event through. Paused time is not
+        counted in the pipeline latency, which is measured around the pipeline itself."""
+        while self.paused.is_set() and not self.stop.is_set():
+            with self.step_lock:
+                if self.step_budget > 0:
+                    self.step_budget -= 1
+                    return
+            time.sleep(0.05)
+
     def work(self):
         self.status = "running"
         delay = float(self.opts.get("delay", 0.6))
+        active_pipeline_s = 0.0
         try:
+            t_init = time.perf_counter()
             gen = stream_scenario(self.scenario, self.memory, self.models, self.logger, self.cfg,
                                   mode=self.opts.get("mode", "replay"), thread_id=self.id,
                                   token_budget=self.opts.get("budget"))
-            for update in gen:
+            it = iter(gen)
+            active_pipeline_s += time.perf_counter() - t_init
+            while True:
                 if self.stop.is_set():
                     self.status = "stopped"
                     break
+                t_step = time.perf_counter()
+                try:
+                    update = next(it)
+                except StopIteration:
+                    active_pipeline_s += time.perf_counter() - t_step
+                    self.status = "done"
+                    break
+                step_s = time.perf_counter() - t_step
+                active_pipeline_s += step_s
                 for node, val in (update or {}).items():
                     if not isinstance(val, dict):
                         continue
                     if node == "next_event" and val.get("current"):
-                        self.push("event", {"turn": val.get("turn"), "event": public_event(val["current"])})
+                        self.push("event", {"turn": val.get("turn"), "event": public_event(val["current"]),
+                                            "pipeline_latency_s": round(active_pipeline_s, 6)})
                         if delay > 0:
                             time.sleep(delay)
-                    if node == "report":
-                        for a in val.get("answers", []):
-                            gold, rep = a.get("gold") or {}, a.get("report") or {}
-                            ok = rep.get("root_cause") == gold.get("root_cause") and \
-                                normalize_machine(rep.get("machine")) == normalize_machine(gold.get("machine"))
-                            a = {**a, "correct": ok}
-                            self.answers.append(a)
-                            self.push("answer", a)
-            else:
-                self.status = "done"
+                        self._hold()
+                    elif node == "supervisor":       # which pipeline the control room picked
+                        for t in val.get("turns", []):
+                            self.push("route", {"turn": t["turn"], "event_id": t["event_id"], "route": t["route"],
+                                                "method": t["route_method"],
+                                                "correct": t["route"] == t.get("gold_route")})
+                    elif node in ("replay_write", "sensor", "history", "diagnosis", "report",
+                                  "spc", "traceability", "predictive"):
+                        if node in ("spc", "traceability", "predictive"):
+                            for t in val.get("tasks", []):
+                                t = {**t, "correct": task_correct(t["agent"], t["parsed"], t.get("gold") or {})}
+                                self.tasks.append(t)
+                                self.push("task", t)
+                        for trn in val.get("turns", []):
+                            self.push("pipeline_step", {
+                                "node": node, **trn,
+                                "step_latency_s": round(step_s, 6),
+                                "pipeline_latency_s": round(active_pipeline_s, 6),
+                            })
+                        if node == "report":
+                            for a in val.get("answers", []):
+                                gold, rep = a.get("gold") or {}, a.get("report") or {}
+                                ok = rep.get("root_cause") == gold.get("root_cause") and \
+                                    normalize_machine(rep.get("machine")) == normalize_machine(gold.get("machine"))
+                                a = {**a, "correct": ok}
+                                self.answers.append(a)
+                                self.push("answer", a)
+                    elif node == "maintenance":
+                        self.push("pipeline_step", {
+                            "node": "maintenance", "agent": "hub",
+                            "step_latency_s": round(step_s, 6),
+                            "pipeline_latency_s": round(active_pipeline_s, 6),
+                        })
+            self.pipeline_latency_s = round(active_pipeline_s, 6)
             n = len(self.answers)
             self.push("done", {"status": self.status, "answers": n,
                                "correct": sum(a["correct"] for a in self.answers),
+                               "tasks": len(self.tasks), "tasks_correct": sum(t["correct"] for t in self.tasks),
+                               "pipeline_latency_s": self.pipeline_latency_s,
                                "stats": self.memory.stats()})
         except Exception as e:
             self.status = "error"
@@ -226,6 +290,10 @@ async def ws_run(ws: WebSocket):
                 run.thread.start()
             elif msg.get("type") == "stop" and run is not None:
                 run.stop.set()
+            elif msg.get("type") in ("pause", "resume") and run is not None:
+                run.set_paused(msg["type"] == "pause")
+            elif msg.get("type") == "step" and run is not None:
+                run.step()
     except WebSocketDisconnect:
         if run is not None:
             run.stop.set()
@@ -303,7 +371,23 @@ def graph(rid: str, limit: int = 300):
 def run_info(rid: str):
     run = get_run(rid)
     return {"id": run.id, "status": run.status, "scenario": run.scenario["scenario_id"],
+            "pipeline_latency_s": run.pipeline_latency_s,
             "answers": run.answers, "stats": run.memory.stats()}
+
+
+@app.get("/api/benchmarks/latest")
+def latest_benchmark():
+    """Return whole-pipeline and inter-agent latency breakdowns from saved benchmark runs."""
+    from eval.latency import analyze_directory
+    candidates = [
+        PROJECT_ROOT / "results/qwen3_8b_smoke/run",
+        PROJECT_ROOT / "results/qwen3_8b",
+        PROJECT_ROOT / "results/dev_mock",
+    ]
+    for d in candidates:
+        if (d / "runs.jsonl").exists() or (d / "calls.jsonl").exists():
+            return {"source": str(d.relative_to(PROJECT_ROOT)).replace("\\", "/"), **analyze_directory(d)}
+    return {"source": None, "pipeline": [], "agents": [], "communications": []}
 
 
 # ======================= built UI =======================

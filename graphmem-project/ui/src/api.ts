@@ -26,8 +26,23 @@ export function connect() {
 export interface StartOptions { scenario: string; preset: string; condition: string; mode: string; delay: number }
 
 export function startRun(o: StartOptions) {
-  useStore.getState().reset();
-  ws?.send(JSON.stringify({ type: "start", ...o }));
+  const st = useStore.getState();
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    st.set({ error: "Cannot start: the backend is not connected. Check that the server is running on port 8000." });
+    return;
+  }
+  st.reset();
+  st.set({ starting: true, startedAt: performance.now(), finishedAt: undefined, scenarioId: o.scenario, wsStatus: "connected" });
+  ws.send(JSON.stringify({ type: "start", ...o }));
+}
+
+// Playback: the server holds before the next event while paused; a step lets one event through.
+export function pauseRun(paused: boolean) {
+  ws?.send(JSON.stringify({ type: paused ? "pause" : "resume" }));
+}
+
+export function stepRun() {
+  ws?.send(JSON.stringify({ type: "step" }));
 }
 
 export function stopRun() {

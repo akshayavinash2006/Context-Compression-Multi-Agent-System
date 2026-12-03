@@ -1,6 +1,10 @@
 """W3: merge-or-create scoring and decision rule (plan §8.3)."""
 from __future__ import annotations
 
+import re
+
+TIMESTAMP = re.compile(r"\b(?:[01]\d|2[0-3]):[0-5]\d\b")
+
 
 def weighted_jaccard(a: set[str], b: set[str], idf) -> float:
     union = a | b
@@ -32,6 +36,13 @@ def id_keywords(store, kids) -> set[str]:
     return {k for k in kids if store.g.nodes[k]["kind"] in ID_KINDS}
 
 
+def different_times(a: str, b: str) -> bool:
+    """Two time-stamped readings taken at different times are a time series, not a duplicate or a
+    correction (e.g. electrode cap wear 54% at 07:10, then 61% at 08:30)."""
+    ta, tb = set(TIMESTAMP.findall(a)), set(TIMESTAMP.findall(b))
+    return bool(ta and tb and ta != tb)
+
+
 def score_candidates(mem, new_text: str, new_kids: list[str],
                      exclude: list[str] | None = None) -> tuple[str, dict | None, list[dict]]:
     """Returns (decision, best candidate, all scored candidates).
@@ -40,6 +51,7 @@ def score_candidates(mem, new_text: str, new_kids: list[str],
     - ID guard: two memories about different machines / POs are never merged or updated.
     - Sources: a memory is never merged into, or allowed to supersede, the memories it was
       derived from (an answer builds on its facts, it does not replace them).
+    - Time guard: readings stamped with different times are never merged or updated.
     """
     cfg, store = mem.cfg, mem.store
     if not cfg.merge.get("enabled", True):
@@ -53,7 +65,8 @@ def score_candidates(mem, new_text: str, new_kids: list[str],
         for m in store.memories_of(kid):
             shared[m] = shared.get(m, 0) + 1
     cands = [m for m, n in shared.items() if n >= cfg.merge.candidate_min_shared_keywords
-             and m not in skip and id_keywords(store, store.keywords_of(m)) == new_ids]
+             and m not in skip and id_keywords(store, store.keywords_of(m)) == new_ids
+             and not different_times(new_text, store.g.nodes[m]["text"])]
     if not cands:
         return "create", None, []
     new_vec = mem.embed(new_text)
