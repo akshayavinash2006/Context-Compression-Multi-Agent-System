@@ -120,6 +120,9 @@ class Run:
         self.opts = opts
         self.loop, self.queue = loop, queue
         self.stop = threading.Event()
+        self.paused = threading.Event()              # set = hold before processing the next event
+        self.step_budget = 0                         # events allowed through while paused
+        self.step_lock = threading.Lock()
         self.status = "starting"
         cfg = CFG.copy()
         self.cfg = cfg
@@ -139,6 +142,24 @@ class Run:
     def push(self, kind: str, payload: dict):
         msg = {"type": kind, "run_id": self.id, "t": round(time.time(), 3), **payload}
         self.loop.call_soon_threadsafe(self.queue.put_nowait, msg)
+
+    def set_paused(self, paused: bool):
+        (self.paused.set if paused else self.paused.clear)()
+        self.push("playback", {"paused": paused})
+
+    def step(self):
+        with self.step_lock:
+            self.step_budget += 1
+
+    def _hold(self):
+        """Wait here while paused; a step lets exactly one event through. Paused time is not
+        counted in the pipeline latency, which is measured around the pipeline itself."""
+        while self.paused.is_set() and not self.stop.is_set():
+            with self.step_lock:
+                if self.step_budget > 0:
+                    self.step_budget -= 1
+                    return
+            time.sleep(0.05)
 
     def work(self):
         self.status = "running"
@@ -172,6 +193,7 @@ class Run:
                                             "pipeline_latency_s": round(active_pipeline_s, 6)})
                         if delay > 0:
                             time.sleep(delay)
+                        self._hold()
                     elif node == "supervisor":       # which pipeline the control room picked
                         for t in val.get("turns", []):
                             self.push("route", {"turn": t["turn"], "event_id": t["event_id"], "route": t["route"],
@@ -268,6 +290,10 @@ async def ws_run(ws: WebSocket):
                 run.thread.start()
             elif msg.get("type") == "stop" and run is not None:
                 run.stop.set()
+            elif msg.get("type") in ("pause", "resume") and run is not None:
+                run.set_paused(msg["type"] == "pause")
+            elif msg.get("type") == "step" and run is not None:
+                run.step()
     except WebSocketDisconnect:
         if run is not None:
             run.stop.set()

@@ -1,6 +1,9 @@
 import { AnimatePresence, motion } from "framer-motion";
 import { AgentLens } from "../components/AgentLens";
 import { AgentSheet } from "../components/AgentSheet";
+import { MessageLog } from "../components/MessageLog";
+import { pauseRun, stepRun } from "../api";
+import { who } from "../messages";
 import { Counter, Spark } from "../components/ui";
 import { ZONES } from "../layout";
 import { go } from "../router";
@@ -9,6 +12,27 @@ import { STATUS_COLOR, STATUS_LABEL } from "../status";
 import { fmtDuration, useStore } from "../store";
 
 const LEGEND = [["#2ee6d0", "Writing"], ["#fbbf24", "Reading"], ["#a78bfa", "Calling LLM"], ["#4ade80", "Merged"], ["#f87171", "Replaced"]];
+
+// Pause the run, step one event at a time, and see which event is waiting.
+function Playback() {
+  const { wsStatus, paused, lastEvent } = useStore();
+  if (wsStatus !== "running") return null;
+  return (
+    <div className={`playback ${paused ? "paused" : ""}`}>
+      <div className="pb-buttons">
+        <button className="btn" onClick={() => pauseRun(!paused)} aria-pressed={paused}>
+          {paused ? <><svg viewBox="0 0 24 24"><path d="M7 5v14l12-7z" /></svg>Resume</> : <><svg viewBox="0 0 24 24"><path d="M7 5h4v14H7zM13 5h4v14h-4z" /></svg>Pause</>}
+        </button>
+        <button className="btn" onClick={stepRun} disabled={!paused} title={paused ? "Process the waiting event, then pause again" : "Pause first to step one event at a time"}>
+          <svg viewBox="0 0 24 24"><path d="M6 5v14l9-7zM16 5h3v14h-3z" /></svg>Next event
+        </button>
+      </div>
+      {paused && lastEvent && (
+        <p className="pb-note"><b>Waiting:</b> event {lastEvent.turn} from {who(lastEvent.source)}: “{lastEvent.text}”</p>
+      )}
+    </div>
+  );
+}
 
 function SceneOverlay() {
   const { cfg, scenarios, turn, totalEvents, question, wsStatus } = useStore();
@@ -21,6 +45,7 @@ function SceneOverlay() {
         <p>{sc ? `${sc.events} events · ${sc.questions} diagnosis questions` : "Open the Run page to choose options and start a run."}</p>
         {totalEvents > 0 && <p className="turn">Event <b><Counter value={turn} /></b> of {totalEvents}</p>}
       </div>
+      <Playback />
       <div className="scene-legend">{LEGEND.map(([c, l]) => <span key={l}><i style={{ background: c, boxShadow: `0 0 8px ${c}` }} />{l}</span>)}</div>
       <AnimatePresence>
         {question && (
@@ -36,7 +61,7 @@ function SceneOverlay() {
 }
 
 function Rail() {
-  const { tokens, graphCum, fullCum, condition, agents, counts, feed, selectedAgent, pipelineLatencyS, llmTotalS, set } = useStore();
+  const { tokens, graphCum, fullCum, condition, agents, counts, selectedAgent, pipelineLatencyS, llmTotalS, set } = useStore();
   const saved = fullCum > 0 ? Math.round((1 - graphCum / fullCum) * 100) : 0;
   const pipeS = Math.max(pipelineLatencyS, llmTotalS);
   return (
@@ -58,6 +83,8 @@ function Rail() {
               </div>
             </section>
 
+            <MessageLog />
+
             <section className="card glass">
               <header className="card-head"><h2>Agents</h2><span className="muted">{counts.active} memories</span></header>
               <ul className="roster">
@@ -74,20 +101,6 @@ function Rail() {
               </ul>
             </section>
 
-            <section className="card glass">
-              <header className="card-head"><h2>Latest</h2><button className="link-btn" onClick={() => go("activity")}>All activity →</button></header>
-              <ul className="ticker">
-                <AnimatePresence initial={false}>
-                  {feed.slice(0, 4).map((f) => (
-                    <motion.li key={f.id} initial={{ opacity: 0, y: -10 }} animate={{ opacity: 1, y: 0 }} exit={{ opacity: 0 }}>
-                      <span className="ftag" style={{ color: f.tagColor }}>{f.tag}</span>
-                      <span className="ttext">{f.text}</span>
-                    </motion.li>
-                  ))}
-                </AnimatePresence>
-                {feed.length === 0 && <li className="muted">Waiting for the first event…</li>}
-              </ul>
-            </section>
           </motion.div>
         )}
       </AnimatePresence>

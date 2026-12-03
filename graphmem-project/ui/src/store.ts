@@ -1,5 +1,6 @@
 import { create } from "zustand";
-import { readable } from "./report";
+import { readable, parseReport, reportLine } from "./report";
+import { short, type Msg } from "./messages";
 
 // ---------- server message types ----------
 export interface ScenarioInfo { id: string; kind: string; events: number; questions: number; machines: string[]; has_zones: boolean; injected: boolean }
@@ -25,7 +26,7 @@ export interface AgentState {
   llmLatencyS: number; writeLatencyS: number; readLatencyS: number; compressLatencyS: number; turnLatencyS: number;
 }
 
-export interface Packet { id: number; from: string; to: string; color: string; born: number; duration: number }
+export interface Packet { id: number; from: string; to: string; color: string; born: number; duration: number; label?: string; msg?: number }
 export interface FeedItem { id: number; turn: number; kind: string; agent?: string; text: string; tag?: string; tagColor?: string; memoryId?: string }
 export interface TokenPoint { call: number; graph: number; full: number }
 // Agent -> agent context transfer: a memory written by `from` reached `to` (pushed, read, or handed off).
@@ -131,6 +132,10 @@ interface State {
   turn: number;
   agents: Record<string, AgentState>;
   packets: Packet[];
+  messages: Msg[];          // what moved between whom, newest first
+  paused: boolean;          // server is holding before the next event
+  lastEvent?: { turn: number; text: string; source: string };   // the event most recently announced
+  focusMsg?: number;        // message whose route is highlighted on the floor
   hubPulse: { at: number; color: string };
   feed: FeedItem[];
   tokens: TokenPoint[];
@@ -181,6 +186,7 @@ const runReset = {
   pipelineSteps: [] as PipelineStep[], pipelineLatencyS: 0, llmTotalS: 0, writeTotalS: 0, readTotalS: 0, compressTotalS: 0, handoffTotalS: 0,
   graphCum: 0, fullCum: 0, lastRead: {} as Record<string, ReadMsg>,
   counts: { create: 0, merge: 0, update: 0, append: 0, active: 0, superseded: 0, origTokens: 0, storedTokens: 0 },
+  messages: [] as Msg[], paused: false, focusMsg: undefined as number | undefined, lastEvent: undefined,
   question: undefined, answers: [] as AnswerMsg[], tasks: [] as TaskMsg[], openMemory: undefined, openTrace: undefined, error: undefined,
 };
 
@@ -210,6 +216,14 @@ export const useStore = create<State>((set, get) => ({
     });
     const feed = (item: Omit<FeedItem, "id">) => [{ id: seq++, ...item }, ...get().feed].slice(0, 250);
     const packet = (from: string, to: string, color: string, duration = 900): Packet => ({ id: seq++, from, to, color, born: t, duration });
+    // Lanes only run between a building and the memory core, so agent-to-agent traffic travels via the core.
+    const relay = (from: string, to: string, color: string, label: string, msgId: number, delay = 0): Packet[] =>
+      from === "hub" || to === "hub"
+        ? [{ ...packet(from, to, color, 1300), born: t + delay, label, msg: msgId }]
+        : [{ ...packet(from, "hub", color, 1100), born: t + delay, label, msg: msgId },
+           { ...packet("hub", to, color, 1100), born: t + delay + 1000, label, msg: msgId }];
+    const newMsg = (m: Omit<Msg, "id">): Msg => ({ id: seq++, ...m });
+    const log = (...ms: Msg[]) => [...ms.reverse(), ...get().messages].slice(0, 300);
 
     switch (m.type) {
       case "run_started": {
@@ -221,11 +235,12 @@ export const useStore = create<State>((set, get) => ({
       }
       case "event": {
         const ev = m.event as PlantEvent;
-        const patch: Partial<State> = { turn: m.turn as number };
+        const patch: Partial<State> = { turn: m.turn as number, lastEvent: { turn: m.turn as number, text: ev.text, source: ev.source_agent } };
         if (typeof m.pipeline_latency_s === "number") patch.pipelineLatencyS = m.pipeline_latency_s;
         if (ev.type === "question") {
           patch.question = { text: ev.text, eventId: ev.id, zone: ev.zone };
           patch.feed = feed({ turn: m.turn as number, kind: "question", agent: "supervisor", text: ev.text, tag: "QUESTION", tagColor: "#f472b6" });
+          patch.messages = log(newMsg({ turn: m.turn as number, kind: "question", from: "user", to: "supervisor", title: "Question", text: ev.text, color: "#f472b6" }));
         }
         set(patch);
         break;
@@ -238,8 +253,11 @@ export const useStore = create<State>((set, get) => ({
         const counts = { ...s.counts, [w.decision]: (s.counts[w.decision as keyof typeof s.counts] as number ?? 0) + 1,
           active: st.active_memories ?? s.counts.active, superseded: st.superseded_memories ?? s.counts.superseded,
           origTokens: w.orig_tokens_total ?? s.counts.origTokens, storedTokens: st.stored_tokens_active ?? s.counts.storedTokens };
-        const packets = [...s.packets, packet(w.agent, "hub", decisionColor(w.decision))];
-        for (const n of w.notified.slice(0, 3)) packets.push({ ...packet("hub", n, "#22d3ee", 1100), born: t + 700 });
+        const wm = newMsg({ turn: w.turn, kind: "write", from: w.agent, to: "hub", title: `${w.decision.toUpperCase()} ${w.memory_id}`,
+          text: w.text, original: w.original, memoryIds: [w.memory_id], pushedTo: w.notified, tokens: w.tokens,
+          origTokens: w.orig_tokens, color: decisionColor(w.decision) });
+        const packets = [...s.packets, { ...packet(w.agent, "hub", decisionColor(w.decision), 1300), label: `${w.memory_id} · ${short(w.text, 40)}`, msg: wm.id }];
+        for (const n of w.notified.slice(0, 3)) packets.push({ ...packet("hub", n, "#22d3ee", 1200), born: t + 1100, label: `inbox · ${w.memory_id}`, msg: wm.id });
 
         const prev = s.memories[w.memory_id];
         const memories = { ...s.memories, [w.memory_id]: {
@@ -261,7 +279,7 @@ export const useStore = create<State>((set, get) => ({
         const curAg = s.agents[w.agent] ?? blankAgent();
 
         set({
-          counts, packets, memories, memWriteLat, commits, contextFlows: flows,
+          counts, packets, memories, memWriteLat, commits, contextFlows: flows, messages: log(wm),
           writeTotalS: s.writeTotalS + wLat,
           hubPulse: { at: t + 800, color: decisionColor(w.decision) },
           agents: agentPatch(w.agent, {
@@ -275,8 +293,12 @@ export const useStore = create<State>((set, get) => ({
       case "read": {
         const r = m as unknown as ReadMsg;
         const rLat = Number(r.latency_s ?? 0);
+        const rm = newMsg({ turn: r.turn, kind: "read", from: "hub", to: r.agent, title: `${r.memory_ids.length} facts`,
+          text: r.memory_ids.map((id) => `[${id}] ${s.memories[id]?.text ?? ""}`.trim()).join("\n") || "No facts matched",
+          memoryIds: r.memory_ids, tokens: r.tokens_used, color: "#fbbf24" });
         const packets = [...s.packets];
-        r.memory_ids.slice(0, 5).forEach((_, i) => packets.push({ ...packet("hub", r.agent, "#fbbf24", 1000), born: t + i * 120 }));
+        r.memory_ids.slice(0, 5).forEach((_, i) => packets.push({ ...packet("hub", r.agent, "#fbbf24", 1200), born: t + i * 120,
+          ...(i === 0 ? { label: `${r.memory_ids.length} facts · ${r.tokens_used} tok`, msg: rm.id } : {}) }));
         const memories = { ...s.memories };
         let flows = s.contextFlows;
         const authorMems = new Map<string, string[]>();
@@ -301,7 +323,7 @@ export const useStore = create<State>((set, get) => ({
         }
         const curAg = s.agents[r.agent] ?? blankAgent();
         set({
-          packets, memories, contextFlows: flows, lastRead: { ...s.lastRead, [r.agent]: r },
+          packets, memories, contextFlows: flows, lastRead: { ...s.lastRead, [r.agent]: r }, messages: log(rm),
           readTotalS: s.readTotalS + rLat,
           agents: agentPatch(r.agent, {
             status: "reading", since: t, reads: curAg.reads + 1,
@@ -348,7 +370,11 @@ export const useStore = create<State>((set, get) => ({
           });
           if (memories[id]) memories[id] = { ...memories[id], readers: addUnique(memories[id].readers, to) };
         });
-        set({ contextFlows: flows, memories, handoffTotalS: s.handoffTotalS + gapS });
+        const htext = ids.map((id) => s.memories[id]?.text).filter(Boolean).join("\n") || ids.join(", ");
+        const hm = newMsg({ turn: m.turn as number, kind: "handoff", from, to, title: "Hand-off", text: htext,
+          memoryIds: ids, tokens: m.tokens as number, color: "#f472b6" });
+        set({ contextFlows: flows, memories, handoffTotalS: s.handoffTotalS + gapS, messages: log(hm),
+          packets: [...s.packets, ...relay(from, to, "#f472b6", short(htext, 40), hm.id)] });
         break;
       }
       case "llm_start": {
@@ -434,7 +460,10 @@ export const useStore = create<State>((set, get) => ({
         break;
       case "answer": {
         const a = m as unknown as AnswerMsg;
-        set({ answers: [...s.answers, a], question: undefined,
+        const am = newMsg({ turn: a.turn, kind: "answer", from: "report", to: "user", title: a.correct ? "Correct" : "Incorrect",
+          text: reportLine(parseReport(JSON.stringify(a.report)) ?? { ...a.report }), memoryIds: [a.report_memory_id],
+          color: a.correct ? "#4ade80" : "#f87171" });
+        set({ answers: [...s.answers, a], question: undefined, messages: log(am),
           feed: feed({ turn: a.turn, kind: "answer", agent: "report", text: `${a.report.machine}: ${a.report.root_cause} (expected ${a.gold.root_cause})`,
             tag: a.correct ? "CORRECT" : "WRONG", tagColor: a.correct ? "#4ade80" : "#f87171", memoryId: a.report_memory_id }) });
         break;
@@ -442,7 +471,10 @@ export const useStore = create<State>((set, get) => ({
       case "route": {                       // the Control Room (Supervisor) picked a pipeline
         const first: Record<string, string> = { diagnosis: "diagnosis", quality: "spc", traceability: "traceability", predictive: "predictive" };
         const to = first[m.route as string] ?? "diagnosis";
-        set({ packets: [...s.packets, packet("supervisor", to, "#fb7185")],
+        const qm = newMsg({ turn: m.turn as number, kind: "route", from: "supervisor", to, title: `Route · ${m.route}`,
+          text: `${s.question?.text ? `"${s.question.text}" ` : ""}sent to ${m.route}${m.method === "rules" ? " (keyword rules)" : ""}`,
+          color: "#fb7185" });
+        set({ packets: [...s.packets, ...relay("supervisor", to, "#fb7185", `→ ${m.route}`, qm.id)], messages: log(qm),
           feed: feed({ turn: m.turn as number, kind: "route", agent: "supervisor", text: `routed to ${m.route}${m.method === "rules" ? " (keyword rules)" : ""}`,
             tag: "ROUTE", tagColor: "#fb7185" }) });
         break;
@@ -452,14 +484,19 @@ export const useStore = create<State>((set, get) => ({
         const shown = k.agent === "spc" ? `traced to ${k.parsed.machine || "?"} (expected ${k.gold.source_machine})`
           : k.agent === "traceability" ? `lots ${(k.parsed.lots ?? []).join(", ") || "none"} (expected ${(k.gold.lots ?? []).join(", ")})`
           : k.answer;
-        set({ tasks: [...s.tasks, k], question: k.agent === "spc" ? s.question : undefined,
+        const km = newMsg({ turn: k.turn, kind: "task", from: k.agent, to: "user", title: k.correct ? "Correct" : "Incorrect",
+          text: shown, memoryIds: [k.memory_id], color: k.correct ? "#4ade80" : "#f87171" });
+        set({ tasks: [...s.tasks, k], question: k.agent === "spc" ? s.question : undefined, messages: log(km),
           feed: feed({ turn: k.turn, kind: "task", agent: k.agent, text: shown, tag: k.correct ? "CORRECT" : "WRONG",
             tagColor: k.correct ? "#4ade80" : "#f87171", memoryId: k.memory_id }) });
         break;
       }
+      case "playback":
+        set({ paused: Boolean(m.paused) });
+        break;
       case "done": {
         const donePipe = typeof m.pipeline_latency_s === "number" ? m.pipeline_latency_s : s.pipelineLatencyS;
-        set({ wsStatus: (m.status as Status) ?? "done", finishedAt: t, starting: false, pipelineLatencyS: donePipe });
+        set({ wsStatus: (m.status as Status) ?? "done", finishedAt: t, starting: false, pipelineLatencyS: donePipe, paused: false });
         break;
       }
       case "error":

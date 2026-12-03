@@ -5,7 +5,7 @@ import { Bloom, EffectComposer, Vignette } from "@react-three/postprocessing";
 import { Color, Group } from "three";
 import { ZONES } from "../layout";
 import { useStore } from "../store";
-import { Lanes, Packets } from "./Flows";
+import { Lanes, Packets, RouteHighlight } from "./Flows";
 import { Hub } from "./Hub";
 import { Zone } from "./Zone";
 
@@ -98,6 +98,7 @@ export function Factory({ interactive = true }: { interactive?: boolean }) {
       {ZONES.map((z) => <Zone key={z.id} zone={z} />)}
       <Vehicles />
       <Packets />
+      <RouteHighlight />
       <Sparkles count={90} scale={[W, 18, D]} position={[0, 9, 0]} size={3.2} speed={0.25} color="#5ff2e0" opacity={0.55} />
 
       <OrbitControls target={[0, 2, 0]} enableDamping enablePan={false} enabled={interactive}

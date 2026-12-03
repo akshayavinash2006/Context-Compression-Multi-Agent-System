@@ -36,6 +36,15 @@ export function startRun(o: StartOptions) {
   ws.send(JSON.stringify({ type: "start", ...o }));
 }
 
+// Playback: the server holds before the next event while paused; a step lets one event through.
+export function pauseRun(paused: boolean) {
+  ws?.send(JSON.stringify({ type: paused ? "pause" : "resume" }));
+}
+
+export function stepRun() {
+  ws?.send(JSON.stringify({ type: "step" }));
+}
+
 export function stopRun() {
   ws?.send(JSON.stringify({ type: "stop" }));
 }
